@@ -72,11 +72,13 @@ port_in_use() {
 }
 
 gen_password() {
+    local pw=""
     if has_cmd openssl; then
-        openssl rand -base64 32 | tr -d '/+=' | cut -c1-20
+        pw=$(openssl rand -base64 32 | tr -d '/+=' | cut -c1-20)
     else
-        tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 20
+        pw=$( (tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null || true) | head -c 20 )
     fi
+    printf '%s\n' "$pw"
 }
 
 gen_short_id() {
@@ -91,6 +93,13 @@ gen_short_id() {
     fi
 }
 
+trim_ws() {
+    local s=$1
+    s=${s#"${s%%[![:space:]]*}"}
+    s=${s%"${s##*[![:space:]]}"}
+    printf '%s' "$s"
+}
+
 valid_port()   { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; }
 valid_email()  { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
@@ -102,15 +111,39 @@ valid_ipv4()   {
     read -r a b c d <<< "$1"
     (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
 }
-valid_ipv6()   { [[ $1 == *:* && $1 =~ ^[0-9a-fA-F:]+$ ]]; }
+valid_ipv6()   {
+    local s=$1
+    [[ $s == *:* && $s =~ ^[0-9a-fA-F:]+$ ]] || return 1
+    [[ $s =~ [0-9a-fA-F] ]] || return 1
+    [[ $s != *:::* ]] || return 1
+    # At most one "::" compression is valid in an IPv6 address.
+    local rest=${s#*::}
+    if [ "$rest" != "$s" ] && [[ $rest == *::* ]]; then
+        return 1
+    fi
+    return 0
+}
 valid_host()   { valid_ipv4 "$1" || valid_ipv6 "$1" || valid_domain "$1"; }
 
 # Strip scheme, path, port, trailing dot, and lowercase a domain input.
 normalize_domain() {
-    local d=${1,,}
+    local d
+    d=$(trim_ws "$1")
+    d=${d,,}
     d=${d#http://}; d=${d#https://}; d=${d%%/*}
     d=${d%%:*}; d=${d%.}
     printf '%s' "$d"
+}
+
+# Use dual-stack "::" only when IPv6 is enabled and dual-stack binding is allowed.
+detect_listen_addr() {
+    if [ -r /proc/net/if_inet6 ] \
+        && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = "0" ] \
+        && [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)" = "0" ]; then
+        printf '::'
+    else
+        printf '0.0.0.0'
+    fi
 }
 
 # Escape a string as a JSON double-quoted literal.
@@ -536,7 +569,7 @@ EOF
 }
 
 do_install_hy2() {
-    local port domain email password bw_up bw_down bak="" st i ok=0 bw_json=""
+    local port domain email password bw_up bw_down listen_addr bak="" st i ok=0 bw_json=""
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -548,8 +581,9 @@ do_install_hy2() {
     fi
 
     read -rp "UDP port (default 8443): " port || return 0
-    port=${port:-8443}
+    port=$(trim_ws "${port:-8443}")
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
+    port=$((10#$port))
 
     read -rp "Domain name (must resolve to this server's IP with CDN disabled): " domain || return 0
     domain=$(normalize_domain "$domain")
@@ -557,7 +591,7 @@ do_install_hy2() {
         || { err "Invalid domain: $domain. Enter a hostname such as us.example.com."; return 1; }
 
     read -rp "ACME email address (default admin@$domain): " email || return 0
-    email=${email:-admin@$domain}
+    email=$(trim_ws "${email:-admin@$domain}")
     valid_email "$email" || { err "Invalid email address: $email"; return 1; }
 
     read -rp "Password (leave blank to generate a strong random password): " password || return 0
@@ -567,12 +601,14 @@ do_install_hy2() {
     fi
 
     read -rp "Server upload / client download (integer Mbps, default 0 for unlimited): " bw_up || return 0
-    bw_up=${bw_up:-0}
+    bw_up=$(trim_ws "${bw_up:-0}")
     valid_speed "$bw_up" || { err "Invalid bandwidth: $bw_up. Enter a non-negative integer such as 100 or 0."; return 1; }
+    bw_up=$((10#$bw_up))
 
     read -rp "Server download / client upload (integer Mbps, default 0 for unlimited): " bw_down || return 0
-    bw_down=${bw_down:-0}
+    bw_down=$(trim_ws "${bw_down:-0}")
     valid_speed "$bw_down" || { err "Invalid bandwidth: $bw_down. Enter a non-negative integer such as 100 or 0."; return 1; }
+    bw_down=$((10#$bw_down))
 
     port_in_use tcp 80; st=$?
     case $st in
@@ -588,6 +624,7 @@ do_install_hy2() {
     fi
 
     ensure_singbox_ready
+    listen_addr=$(detect_listen_addr)
 
     if [ -s "$HY2_CONFIG" ]; then
         bak="${HY2_CONFIG}.$(date +%Y%m%d-%H%M%S).bak"
@@ -611,7 +648,7 @@ do_install_hy2() {
     {
       "type": "hysteria2",
       "tag": "hy2-in",
-      "listen": "::",
+      "listen": $(json_quote "$listen_addr"),
       "listen_port": $port,
 $bw_json
       "users": [
@@ -657,7 +694,7 @@ EOF
 
     for i in $(seq 1 30); do
         if systemctl is-active --quiet "$SERVICE" \
-            && [ -n "$(find "$ACME_DIR" -name '*.crt' -size +0c 2>/dev/null | head -n1)" ]; then
+            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
             ok=1
             break
         fi
@@ -681,15 +718,16 @@ EOF
 }
 
 do_install_vless() {
-    local port sni uuid host remark detected_ip bak="" st
+    local port sni uuid host remark detected_ip listen_addr bak="" st
     local keypair privkey pubkey sid
 
     echo
     info "VLESS (REALITY + XTLS-Vision) installation wizard (press Enter to accept defaults)"
 
     read -rp "TCP port (default 443): " port || return 0
-    port=${port:-443}
+    port=$(trim_ws "${port:-443}")
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
+    port=$((10#$port))
 
     read -rp "REALITY target / SNI domain (default www.microsoft.com): " sni || return 0
     sni=${sni:-www.microsoft.com}
@@ -707,6 +745,7 @@ do_install_vless() {
     esac
 
     read -rp "UUID (leave blank to auto-generate): " uuid || return 0
+    uuid=$(trim_ws "$uuid")
     if [ -n "$uuid" ]; then
         valid_uuid "$uuid" || { err "Invalid UUID: $uuid"; return 1; }
     fi
@@ -718,13 +757,18 @@ do_install_vless() {
     else
         read -rp "Server IP or domain for client URL (auto-detect failed): " host || return 0
     fi
+    host=$(trim_ws "$host")
     host=${host#[}; host=${host%]}
+    if ! valid_ipv4 "$host" && ! valid_ipv6 "$host"; then
+        host=$(normalize_domain "$host")
+    fi
     if ! valid_host "$host"; then
         err "Invalid server IP or domain: $host"
         return 1
     fi
 
     read -rp "Node remark / name (default VLESS-REALITY): " remark || return 0
+    remark=$(trim_ws "${remark:-VLESS-REALITY}")
     remark=${remark:-VLESS-REALITY}
 
     port_in_use tcp "$port"; st=$?
@@ -735,6 +779,7 @@ do_install_vless() {
     esac
 
     ensure_singbox_ready
+    listen_addr=$(detect_listen_addr)
 
     if [ -z "$uuid" ]; then
         uuid=$(sing-box generate uuid 2>/dev/null | tr -d '[:space:]')
@@ -762,7 +807,7 @@ do_install_vless() {
     {
       "type": "vless",
       "tag": "vless-in",
-      "listen": "::",
+      "listen": $(json_quote "$listen_addr"),
       "listen_port": $port,
       "users": [
         {
@@ -834,8 +879,12 @@ do_remove_hy2() {
     rm -rf "$MASQ_DIR" "$ACME_DIR"
 
     if has_any_protocol; then
-        sing-box check -C "$CONFIG_DIR" && systemctl restart "$SERVICE"
-        info "Hysteria 2 removed. Remaining protocols are still running."
+        if sing-box check -C "$CONFIG_DIR" && systemctl restart "$SERVICE"; then
+            info "Hysteria 2 removed. Remaining protocols are still running."
+        else
+            err "Hysteria 2 removed, but restarting $SERVICE failed. Check: journalctl -u $SERVICE -n 30"
+            return 1
+        fi
     else
         systemctl stop "$SERVICE" 2>/dev/null || true
         info "Hysteria 2 removed. No protocols remain configured; $SERVICE stopped."
@@ -853,8 +902,12 @@ do_remove_vless() {
     rm -f "$VLESS_CONFIG" "$VLESS_META"
 
     if has_any_protocol; then
-        sing-box check -C "$CONFIG_DIR" && systemctl restart "$SERVICE"
-        info "VLESS REALITY removed. Remaining protocols are still running."
+        if sing-box check -C "$CONFIG_DIR" && systemctl restart "$SERVICE"; then
+            info "VLESS REALITY removed. Remaining protocols are still running."
+        else
+            err "VLESS REALITY removed, but restarting $SERVICE failed. Check: journalctl -u $SERVICE -n 30"
+            return 1
+        fi
     else
         systemctl stop "$SERVICE" 2>/dev/null || true
         info "VLESS REALITY removed. No protocols remain configured; $SERVICE stopped."
@@ -868,10 +921,16 @@ do_show_info() {
         print_hy2_info
         echo
         shown=1
+    elif [ -s "$HY2_CONFIG" ]; then
+        warn "Hysteria 2 config exists ($HY2_CONFIG) but metadata ($HY2_META) is missing."
+        shown=1
     fi
     if [ -s "$VLESS_META" ]; then
         print_vless_info
         echo
+        shown=1
+    elif [ -s "$VLESS_CONFIG" ]; then
+        warn "VLESS config exists ($VLESS_CONFIG) but metadata ($VLESS_META) is missing."
         shown=1
     fi
     if [ "$shown" -eq 0 ]; then
@@ -879,8 +938,26 @@ do_show_info() {
     fi
 }
 
+do_service_action() {
+    local action=$1
+    if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
+        warn "$SERVICE is not installed."
+        return 1
+    fi
+    if [ "$action" != "stop" ] && ! has_any_protocol; then
+        warn "No protocols are configured yet. Install Hysteria 2 or VLESS first."
+        return 1
+    fi
+    if systemctl "$action" "$SERVICE"; then
+        info "Service action succeeded: systemctl $action $SERVICE"
+    else
+        err "Service action failed: systemctl $action $SERVICE"
+        return 1
+    fi
+}
+
 do_toggle_autostart() {
-    if ! systemctl list-unit-files "$SERVICE" >/dev/null 2>&1; then
+    if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
         warn "$SERVICE is not installed."
         return 1
     fi
@@ -1012,9 +1089,9 @@ main() {
             3)  do_remove_hy2 ;;
             4)  do_remove_vless ;;
             5)  do_show_info ;;
-            6)  systemctl start "$SERVICE" ;;
-            7)  systemctl stop "$SERVICE" ;;
-            8)  systemctl restart "$SERVICE" ;;
+            6)  do_service_action start ;;
+            7)  do_service_action stop ;;
+            8)  do_service_action restart ;;
             9)  do_toggle_autostart ;;
             10) do_upgrade ;;
             11) do_uninstall_all ;;
