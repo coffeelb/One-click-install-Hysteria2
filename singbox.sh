@@ -193,17 +193,50 @@ firewall_hint() {
 singbox_version()  { has_cmd sing-box && sing-box version 2>/dev/null | awk 'NR==1 {print $3}'; }
 has_any_protocol() { [ -s "$HY2_CONFIG" ] || [ -s "$VLESS_CONFIG" ]; }
 
-# Download to a temp file so failed downloads do not silently succeed.
+# Return the PID holding a POSIX/flock lock on file $1, if any (zero extra deps).
+lock_holder_pid() {
+    local f=$1 ino pid fd
+    [ -e "$f" ] && [ -r /proc/locks ] || return 1
+    ino=$(stat -c %i "$f" 2>/dev/null) || return 1
+    for pid in $(awk -v s=":$ino" 'substr($6, length($6)-length(s)+1) == s {print $5}' /proc/locks); do
+        for fd in /proc/"$pid"/fd/*; do
+            [ "$(readlink "$fd" 2>/dev/null)" = "$f" ] && { printf '%s' "$pid"; return 0; }
+        done
+    done
+    return 1
+}
+
+# Wait politely if another apt/dpkg process (e.g. unattended-upgrades) holds the dpkg lock.
+wait_for_dpkg_lock() {
+    has_cmd dpkg || return 0
+    local i pid comm waited=0
+    for i in $(seq 1 30); do
+        pid=$(lock_holder_pid /var/lib/dpkg/lock-frontend || lock_holder_pid /var/lib/dpkg/lock || true)
+        [ -z "$pid" ] && return 0
+        if [ "$waited" = 0 ]; then
+            comm=$(tr -d '\n' <"/proc/$pid/comm" 2>/dev/null || echo "unknown")
+            warn "dpkg lock is held by PID $pid ($comm). Waiting up to 90s for it to finish ..."
+            waited=1
+        fi
+        sleep 3
+    done
+    comm=$(tr -d '\n' <"/proc/$pid/comm" 2>/dev/null || echo "unknown")
+    err "dpkg lock is still held by PID $pid ($comm) after 90s. Wait for background apt updates to finish and try again."
+    return 1
+}
+
+# Download to a temp directory so failed downloads or dpkg errors leave no stray files.
 run_official_installer() {
-    local tmp rc
-    tmp=$(mktemp) || { err "Could not create a temporary file"; return 1; }
-    if ! curl -fsSL "$INSTALLER_URL" -o "$tmp"; then
-        rm -f "$tmp"
+    wait_for_dpkg_lock || return 1
+    local tmpd rc
+    tmpd=$(mktemp -d) || { err "Could not create a temporary directory"; return 1; }
+    if ! curl -fsSL "$INSTALLER_URL" -o "$tmpd/install.sh"; then
+        rm -rf "$tmpd"
         err "Could not download the official sing-box installer from $INSTALLER_URL."
         return 1
     fi
-    sh "$tmp" "$@"; rc=$?
-    rm -f "$tmp"
+    (cd "$tmpd" && sh "$tmpd/install.sh" "$@"); rc=$?
+    rm -rf "$tmpd"
     return $rc
 }
 
@@ -742,7 +775,7 @@ do_uninstall_all() {
     systemctl disable "$SERVICE" 2>/dev/null || true
 
     if has_cmd dpkg && dpkg -s sing-box >/dev/null 2>&1; then
-        apt-get purge -y sing-box || warn "apt-get purge returned nonzero; continuing cleanup."
+        wait_for_dpkg_lock && apt-get purge -y sing-box || warn "apt-get purge returned nonzero; continuing cleanup."
     elif has_cmd rpm && rpm -q sing-box >/dev/null 2>&1; then
         if has_cmd dnf; then dnf remove -y sing-box || warn "dnf remove failed; continuing cleanup."
         elif has_cmd yum; then yum remove -y sing-box || warn "yum remove failed; continuing cleanup."; fi
