@@ -24,6 +24,7 @@ VLESS_META=$META_DIR/vless.env
 SERVICE=sing-box.service
 DROPIN_DIR=/etc/systemd/system/sing-box.service.d
 DROPIN_FILE=$DROPIN_DIR/10-hardening.conf
+SYSCTL_FILE=/etc/sysctl.d/99-singbox-quic.conf
 STATE_DIR=/var/lib/sing-box
 SVC_USER=sing-box
 INSTALLER_URL=https://sing-box.app/install.sh
@@ -298,6 +299,25 @@ EOF
     chown "root:$SVC_USER" "$BASE_CONFIG"; chmod 640 "$BASE_CONFIG"
 }
 
+# Raise Linux UDP socket buffer limits to 16 MB for QUIC/Hysteria 2 throughput
+# (without lowering values if the host already configured a higher limit).
+tune_udp_buffers() {
+    local target=16777216 rmem wmem
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    if (( 10#$rmem >= target && 10#$wmem >= target )); then
+        return 0
+    fi
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    printf 'net.core.rmem_max = %d\nnet.core.wmem_max = %d\n' "$target" "$target" > "$SYSCTL_FILE"
+    chmod 644 "$SYSCTL_FILE"
+    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        info "Raised UDP socket buffers (rmem_max / wmem_max) to 16 MB for QUIC."
+    else
+        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+    fi
+}
+
 validate_or_rollback() {
     local target=$1 backup=$2 out
     if out=$(sing-box check -C "$CONFIG_DIR" 2>&1); then
@@ -492,12 +512,12 @@ do_install_hy2() {
         info "Generated password: $password"
     fi
 
-    read -rp "Server upload / client download (integer Mbps, default 0 for unlimited): " bw_up || return 0
+    read -rp "Server upload / client download (integer Mbps, default 0 for BBR / no Brutal): " bw_up || return 0
     bw_up=$(trim_ws "${bw_up:-0}")
     valid_speed "$bw_up" || { err "Invalid bandwidth: $bw_up (use a non-negative integer)"; return 1; }
     bw_up=$((10#$bw_up))
 
-    read -rp "Server download / client upload (integer Mbps, default 0 for unlimited): " bw_down || return 0
+    read -rp "Server download / client upload (integer Mbps, default 0 for BBR / no Brutal): " bw_down || return 0
     bw_down=$(trim_ws "${bw_down:-0}")
     valid_speed "$bw_down" || { err "Invalid bandwidth: $bw_down (use a non-negative integer)"; return 1; }
     bw_down=$((10#$bw_down))
@@ -506,6 +526,7 @@ do_install_hy2() {
     warn_if_port_used udp "$port" "UDP port $port is in use (expected if reconfiguring Hysteria 2)." || return 0
 
     ensure_singbox_ready
+    tune_udp_buffers
     listen_addr=$(detect_listen_addr)
     if [ -s "$HY2_CONFIG" ]; then
         bak="${HY2_CONFIG}.$(date +%Y%m%d-%H%M%S).bak"
@@ -787,7 +808,7 @@ do_uninstall_all() {
     fi
 
     rm -rf "$CONFIG_DIR" "$STATE_DIR" "$DROPIN_DIR"
-    rm -f "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
+    rm -f "$SYSCTL_FILE" "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
           /etc/systemd/system/multi-user.target.wants/sing-box@*.service
     id "$SVC_USER" >/dev/null 2>&1 && userdel "$SVC_USER" 2>/dev/null || true
     systemctl daemon-reload
