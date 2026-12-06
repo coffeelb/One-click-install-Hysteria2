@@ -423,6 +423,34 @@ print_hy2_info() {
     fi
     printf '  Client URL     : hysteria2://%s@%s:%s/?sni=%s#%s\n' \
         "$enc_pass" "$domain" "$port" "$domain" "$(url_encode "$domain")"
+
+    echo
+    printf '  %sSingGate / sing-box outbound (JSON):%s\n' "$YELLOW" "$NC"
+    printf '{\n'
+    printf '  "type": "hysteria2",\n'
+    printf '  "tag": "main-out",\n'
+    printf '  "server": %s,\n' "$(json_quote "$domain")"
+    printf '  "server_port": %s,\n' "$port"
+    printf '  "password": %s,\n' "$(json_quote "$password")"
+    [ "${bw_down:-0}" != "0" ] && printf '  "up_mbps": %s,\n' "$bw_down"
+    [ "${bw_up:-0}" != "0" ]   && printf '  "down_mbps": %s,\n' "$bw_up"
+    printf '  "tls": {\n'
+    printf '    "enabled": true,\n'
+    printf '    "server_name": %s\n' "$(json_quote "$domain")"
+    printf '  }\n'
+    printf '}\n'
+
+    echo
+    printf '  %sMimoGate / Mihomo proxy (YAML):%s\n' "$YELLOW" "$NC"
+    printf '  - name: main-out\n'
+    printf '    type: hysteria2\n'
+    printf '    server: %s\n' "$domain"
+    printf '    port: %s\n' "$port"
+    printf '    password: %s\n' "$(json_quote "$password")"
+    [ "${bw_down:-0}" != "0" ] && printf '    up: "%s Mbps"\n' "$bw_down"
+    [ "${bw_up:-0}" != "0" ]   && printf '    down: "%s Mbps"\n' "$bw_up"
+    printf '    sni: %s\n' "$domain"
+    printf '    skip-cert-verify: false\n'
 }
 
 print_vless_info() {
@@ -430,7 +458,7 @@ print_vless_info() {
         warn "VLESS REALITY is not configured."
         return 1
     fi
-    local host port uuid sni pubkey sid remark uri_host
+    local host port uuid sni pubkey sid remark uri_host yaml_host
     host=$(meta_get "$VLESS_META" HOST)
     port=$(meta_get "$VLESS_META" PORT)
     uuid=$(meta_get "$VLESS_META" UUID)
@@ -439,6 +467,11 @@ print_vless_info() {
     sid=$(meta_get "$VLESS_META" SHORT_ID)
     remark=$(meta_get "$VLESS_META" REMARK)
     uri_host=$(format_uri_host "$host")
+    if [[ $host == *:* ]]; then
+        yaml_host=$(json_quote "$host")
+    else
+        yaml_host=$host
+    fi
 
     printf '%s[VLESS REALITY + XTLS-Vision]%s\n' "$CYAN" "$NC"
     printf '  Address        : %s\n' "$host"
@@ -453,6 +486,53 @@ print_vless_info() {
     printf '  Config         : %s\n' "$VLESS_CONFIG"
     printf '  Client URL     : vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s\n' \
         "$uuid" "$uri_host" "$port" "$(url_encode "$sni")" "$(url_encode "$pubkey")" "$sid" "$(url_encode "$remark")"
+
+    echo
+    printf '  %sSingGate / sing-box outbound (JSON):%s\n' "$YELLOW" "$NC"
+    cat <<EOF
+{
+  "type": "vless",
+  "tag": "main-out",
+  "server": $(json_quote "$host"),
+  "server_port": $port,
+  "uuid": $(json_quote "$uuid"),
+  "flow": "xtls-rprx-vision",
+  "packet_encoding": "xudp",
+  "tls": {
+    "enabled": true,
+    "server_name": $(json_quote "$sni"),
+    "utls": {
+      "enabled": true,
+      "fingerprint": "chrome"
+    },
+    "reality": {
+      "enabled": true,
+      "public_key": $(json_quote "$pubkey"),
+      "short_id": $(json_quote "$sid")
+    }
+  }
+}
+EOF
+
+    echo
+    printf '  %sMimoGate / Mihomo proxy (YAML):%s\n' "$YELLOW" "$NC"
+    cat <<EOF
+  - name: main-out
+    type: vless
+    server: $yaml_host
+    port: $port
+    uuid: $uuid
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    packet-encoding: xudp
+    servername: $sni
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: $pubkey
+      short-id: "$sid"
+EOF
 }
 
 do_install_hy2() {
