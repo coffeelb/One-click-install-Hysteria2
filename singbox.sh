@@ -24,7 +24,7 @@ VLESS_META=$META_DIR/vless.env
 SERVICE=sing-box.service
 DROPIN_DIR=/etc/systemd/system/sing-box.service.d
 DROPIN_FILE=$DROPIN_DIR/10-hardening.conf
-SYSCTL_FILE=/etc/sysctl.d/99-singbox-quic.conf
+SYSCTL_FILE=/etc/sysctl.d/99-singbox-net.conf
 STATE_DIR=/var/lib/sing-box
 SVC_USER=sing-box
 INSTALLER_URL=https://sing-box.app/install.sh
@@ -297,22 +297,42 @@ EOF
 EOF
     fi
     chown "root:$SVC_USER" "$BASE_CONFIG"; chmod 640 "$BASE_CONFIG"
+    tune_network
 }
 
-# Raise Linux UDP socket buffer limits to 16 MB for QUIC/Hysteria 2 throughput
-# (without lowering values if the host already configured a higher limit).
-tune_udp_buffers() {
-    local target=16777216 rmem wmem
+# Enable kernel TCP BBR + fq (for VLESS) and raise TCP/UDP socket buffer limits
+# to at least 16 MB (for QUIC/Hysteria 2 and high-BDP TCP), persisted across reboots.
+tune_network() {
+    local target=16777216 rmem wmem tr_max tw_max lines=""
+    has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
+
+    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        lines+="net.core.default_qdisc = fq"$'\n'"net.ipv4.tcp_congestion_control = bbr"$'\n'
+    else
+        warn "Kernel TCP BBR is unavailable; VLESS TCP performance on high-latency links may be reduced."
+    fi
+
     rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
     wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
-    if (( 10#$rmem >= target && 10#$wmem >= target )); then
-        return 0
-    fi
+    tr_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || echo 0)
+    tw_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)
+
+    (( 10#${rmem:-0} < target ))   && rmem=$target
+    (( 10#${wmem:-0} < target ))   && wmem=$target
+    (( 10#${tr_max:-0} < target )) && tr_max=$target
+    (( 10#${tw_max:-0} < target )) && tw_max=$target
+
+    lines+="net.core.rmem_max = $rmem"$'\n'
+    lines+="net.core.wmem_max = $wmem"$'\n'
+    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
+    lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
+
     mkdir -p "$(dirname "$SYSCTL_FILE")"
-    printf 'net.core.rmem_max = %d\nnet.core.wmem_max = %d\n' "$target" "$target" > "$SYSCTL_FILE"
+    printf '%s' "$lines" > "$SYSCTL_FILE"
     chmod 644 "$SYSCTL_FILE"
+    rm -f /etc/sysctl.d/99-singbox-quic.conf
     if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-        info "Raised UDP socket buffers (rmem_max / wmem_max) to 16 MB for QUIC."
+        info "Applied network tuning ($SYSCTL_FILE): TCP BBR/fq and >=16 MB TCP/UDP buffers."
     else
         warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
     fi
@@ -526,7 +546,6 @@ do_install_hy2() {
     warn_if_port_used udp "$port" "UDP port $port is in use (expected if reconfiguring Hysteria 2)." || return 0
 
     ensure_singbox_ready
-    tune_udp_buffers
     listen_addr=$(detect_listen_addr)
     if [ -s "$HY2_CONFIG" ]; then
         bak="${HY2_CONFIG}.$(date +%Y%m%d-%H%M%S).bak"
@@ -808,7 +827,8 @@ do_uninstall_all() {
     fi
 
     rm -rf "$CONFIG_DIR" "$STATE_DIR" "$DROPIN_DIR"
-    rm -f "$SYSCTL_FILE" "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
+    rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-singbox-quic.conf \
+          "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
           /etc/systemd/system/multi-user.target.wants/sing-box@*.service
     id "$SVC_USER" >/dev/null 2>&1 && userdel "$SVC_USER" 2>/dev/null || true
     systemctl daemon-reload
