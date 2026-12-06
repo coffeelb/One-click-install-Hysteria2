@@ -388,10 +388,14 @@ HTML
 
 print_hy2_info() {
     [ -s "$HY2_META" ] || { warn "Hysteria 2 is not configured."; return 1; }
-    local domain port password email bw_up bw_down bw_line sb_bw="" mg_bw=""
-    domain=$(meta_get "$HY2_META" DOMAIN);   port=$(meta_get "$HY2_META" PORT)
+    local domain port password email bw_up bw_down server_ip yaml_server bw_line sb_bw="" mg_bw=""
+    domain=$(meta_get "$HY2_META" DOMAIN);     port=$(meta_get "$HY2_META" PORT)
     password=$(meta_get "$HY2_META" PASSWORD); email=$(meta_get "$HY2_META" EMAIL)
-    bw_up=$(meta_get "$HY2_META" BW_UP);     bw_down=$(meta_get "$HY2_META" BW_DOWN)
+    bw_up=$(meta_get "$HY2_META" BW_UP);       bw_down=$(meta_get "$HY2_META" BW_DOWN)
+    server_ip=$(meta_get "$HY2_META" SERVER_IP 2>/dev/null || true)
+    [ -n "$server_ip" ] || server_ip=$(detect_public_ip || true)
+    [ -n "$server_ip" ] || server_ip=$domain
+    [[ $server_ip == *:* ]] && yaml_server=$(json_quote "$server_ip") || yaml_server=$server_ip
 
     if [ "${bw_up:-0}" = "0" ] && [ "${bw_down:-0}" = "0" ]; then
         bw_line="Unlimited (no server cap; client controls BBR vs Brutal)"
@@ -403,7 +407,8 @@ print_hy2_info() {
 
     cat <<EOF
 ${CYAN}[Hysteria 2]${NC}
-  Domain         : $domain
+  Server IP      : $server_ip
+  Domain / SNI   : $domain
   Port           : $port/udp
   Password       : $password
   ACME email     : $email
@@ -416,7 +421,7 @@ ${CYAN}[Hysteria 2]${NC}
 {
   "type": "hysteria2",
   "tag": "main-out",
-  "server": $(json_quote "$domain"),
+  "server": $(json_quote "$server_ip"),
   "server_port": $port,
   "password": $(json_quote "$password"),${sb_bw}
   "tls": {
@@ -428,7 +433,7 @@ ${CYAN}[Hysteria 2]${NC}
   ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
   - name: main-out
     type: hysteria2
-    server: $domain
+    server: $yaml_server
     port: $port
     password: $(json_quote "$password")${mg_bw}
     sni: $domain
@@ -583,9 +588,11 @@ do_install_hy2() {
 EOF
     validate_or_rollback "$HY2_CONFIG" "$bak" || return 1
 
+    local server_ip
+    server_ip=$(detect_public_ip || true)
     install -m 600 -o root -g root /dev/null "$HY2_META"
-    printf 'DOMAIN=%s\nPORT=%s\nPASSWORD=%s\nEMAIL=%s\nBW_UP=%s\nBW_DOWN=%s\n' \
-        "$domain" "$port" "$password" "$email" "$bw_up" "$bw_down" > "$HY2_META"
+    printf 'SERVER_IP=%s\nDOMAIN=%s\nPORT=%s\nPASSWORD=%s\nEMAIL=%s\nBW_UP=%s\nBW_DOWN=%s\n' \
+        "$server_ip" "$domain" "$port" "$password" "$email" "$bw_up" "$bw_down" > "$HY2_META"
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
