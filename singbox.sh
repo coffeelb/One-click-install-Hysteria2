@@ -394,7 +394,7 @@ print_hy2_info() {
     bw_up=$(meta_get "$HY2_META" BW_UP);     bw_down=$(meta_get "$HY2_META" BW_DOWN)
 
     if [ "${bw_up:-0}" = "0" ] && [ "${bw_down:-0}" = "0" ]; then
-        bw_line="Unlimited (BBR enforced, Brutal disabled)"
+        bw_line="Unlimited (no server cap; client controls BBR vs Brutal)"
     else
         bw_line="${bw_up:-0} Mbps server upload (client download) / ${bw_down:-0} Mbps server download (client upload)"
         [ "${bw_down:-0}" != "0" ] && sb_bw+=$'\n'"  \"up_mbps\": $bw_down," && mg_bw+=$'\n'"    up: \"$bw_down Mbps\""
@@ -532,12 +532,12 @@ do_install_hy2() {
         info "Generated password: $password"
     fi
 
-    read -rp "Server upload / client download (integer Mbps, default 0 for BBR / no Brutal): " bw_up || return 0
+    read -rp "Server upload / client download (integer Mbps, default 0 for unlimited): " bw_up || return 0
     bw_up=$(trim_ws "${bw_up:-0}")
     valid_speed "$bw_up" || { err "Invalid bandwidth: $bw_up (use a non-negative integer)"; return 1; }
     bw_up=$((10#$bw_up))
 
-    read -rp "Server download / client upload (integer Mbps, default 0 for BBR / no Brutal): " bw_down || return 0
+    read -rp "Server download / client upload (integer Mbps, default 0 for unlimited): " bw_down || return 0
     bw_down=$(trim_ws "${bw_down:-0}")
     valid_speed "$bw_down" || { err "Invalid bandwidth: $bw_down (use a non-negative integer)"; return 1; }
     bw_down=$((10#$bw_down))
@@ -553,13 +553,8 @@ do_install_hy2() {
     fi
     write_masq_page "$domain"
 
-    if [ "$bw_up" = "0" ] && [ "$bw_down" = "0" ]; then
-        bw_json='      "ignore_client_bandwidth": true,'
-    else
-        [ "$bw_up" != "0" ]   && bw_json+="      \"up_mbps\": $bw_up,"$'\n'
-        [ "$bw_down" != "0" ] && bw_json+="      \"down_mbps\": $bw_down,"$'\n'
-        bw_json=${bw_json%$'\n'}
-    fi
+    [ "$bw_up" != "0" ]   && bw_json+=$'\n'"      \"up_mbps\": $bw_up,"
+    [ "$bw_down" != "0" ] && bw_json+=$'\n'"      \"down_mbps\": $bw_down,"
 
     install -m 640 -o root -g "$SVC_USER" /dev/null "$HY2_CONFIG"
     cat > "$HY2_CONFIG" <<EOF
@@ -569,8 +564,7 @@ do_install_hy2() {
       "type": "hysteria2",
       "tag": "hy2-in",
       "listen": $(json_quote "$listen_addr"),
-      "listen_port": $port,
-$bw_json
+      "listen_port": $port,${bw_json}
       "users": [{ "name": "default", "password": $(json_quote "$password") }],
       "masquerade": { "type": "file", "directory": $(json_quote "$MASQ_DIR") },
       "tls": {
