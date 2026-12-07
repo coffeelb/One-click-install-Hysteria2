@@ -8,7 +8,6 @@ Hardened Bash one-click installers for **Hysteria 2** (default, official `aperne
 | :--- | :--- | :--- |
 | **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free), static masquerade page, automatic ≥16 MB UDP buffer tuning, live status menu, and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
 | **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or Hysteria 2, with kernel TCP BBR + `fq` and ≥16 MB TCP/UDP buffer tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
-| `hy2.sh` (Legacy) | Official `apernet/hysteria` (`get.hy2.sh`) | Original minimal 9-item Hysteria 2 script, preserved unchanged. |
 
 > **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP, most stable on lossy links) and **`singbox.sh`** for VLESS REALITY on `443/tcp`. Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
 
@@ -64,9 +63,9 @@ The configuration contains your credentials. Redact it before sharing the output
 
 ## Bandwidth & Congestion Control (BBR vs Brutal)
 
-All three scripts (`hysteria2.sh`, `hy2.sh`, and `singbox.sh`) follow the same Hysteria 2 bandwidth negotiation rules — the **client** decides whether to enable Brutal, and the **server** sets the upper cap:
+Both `hysteria2.sh` and `singbox.sh` follow the same Hysteria 2 bandwidth negotiation rules — the **client** decides whether to enable Brutal, and the **server** sets the upper cap:
 
-| Server (`hysteria2.sh` / `hy2.sh` / `singbox.sh`) | Client (e.g. SingGate / MimoGate) | Effective behavior |
+| Server (`hysteria2.sh` / `singbox.sh`) | Client (e.g. SingGate / MimoGate) | Effective behavior |
 | :--- | :--- | :--- |
 | `0 / 0` (bandwidth omitted) | Not set | Bidirectional **BBR** (no Brutal) |
 | `0 / 0` (bandwidth omitted) | Set (e.g. `80 / 80` Mbps) | Bidirectional **Brutal** at the client's rate (no server cap) |
@@ -77,5 +76,8 @@ Each direction is negotiated independently: if the client only sets download ban
 
 ## Notes
 
-- `index.html` is a copy of the masquerade page generated at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
-- `hy2.sh` is kept unchanged for backward compatibility with existing links.
+`index.html` is a copy of the masquerade page generated at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
+
+## License
+
+This project is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
