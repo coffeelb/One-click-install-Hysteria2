@@ -40,6 +40,19 @@ The configuration contains your password. Redact it before sharing the output.
 - port 80 free and reachable from the internet (ACME uses it for the HTTP challenge)
 - the firewall must allow the **UDP** port you pick, since Hysteria clients speak QUIC over UDP, not TCP
 
+## Bandwidth & Congestion Control (BBR vs Brutal)
+
+Both `hy2.sh` and `singbox.sh` follow the same Hysteria 2 bandwidth negotiation rules — the **client** decides whether to enable Brutal, and the **server** sets the upper cap:
+
+| Server (`hy2.sh` / `singbox.sh`) | Client (e.g. SingGate / MimoGate) | Effective behavior |
+| :--- | :--- | :--- |
+| `0 / 0` (bandwidth omitted) | Not set | Bidirectional **BBR** (no Brutal) |
+| `0 / 0` (bandwidth omitted) | Set (e.g. `80 / 80` Mbps) | Bidirectional **Brutal** at the client's rate (no server cap) |
+| Set (e.g. `100 / 100` Mbps) | Not set | Bidirectional **BBR** (client did not declare bandwidth) |
+| Set (e.g. `100 / 100` Mbps) | Set (e.g. `80 / 80` Mbps) | Bidirectional **Brutal** capped at `min(server, client)` per direction |
+
+Each direction is negotiated independently: if the client only sets download bandwidth (`down_mbps`) and omits upload (`up_mbps`), download uses Brutal while upload uses BBR.
+
 ## Notes
 
 `index.html` is a copy of the masquerade page the script generates at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
