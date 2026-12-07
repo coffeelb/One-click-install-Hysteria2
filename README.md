@@ -1,50 +1,72 @@
 # One-click install Hysteria2
 
-A one-click install script for Hysteria 2. It gives you a 9-item menu: install / uninstall / stop / start / restart / enable autostart / disable autostart / upgrade / exit.
+Hardened Bash one-click installers for **Hysteria 2** (default, official `apernet/hysteria` core) and **VLESS (REALITY + XTLS-Vision)** (via `sing-box`).
 
-Installing calls the official Hysteria installer (`get.hy2.sh`) to install the binary and the systemd service, then writes a config with ACME certificates, password authentication and a static masquerade page.
+## Scripts
+
+| Script | Core | Purpose |
+| :--- | :--- | :--- |
+| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free), static masquerade page, automatic ≥16 MB UDP buffer tuning, live status menu, and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
+| **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or Hysteria 2, with kernel TCP BBR + `fq` and ≥16 MB TCP/UDP buffer tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
+| `hy2.sh` (Legacy) | Official `apernet/hysteria` (`get.hy2.sh`) | Original minimal 9-item Hysteria 2 script, preserved unchanged. |
+
+> **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP, most stable on lossy links) and **`singbox.sh`** for VLESS REALITY on `443/tcp`. Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
 
 ## Usage
 
+### Hysteria 2 (Default: `hysteria2.sh`)
+
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hy2.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hysteria2.sh)
 ```
 
 Or download and run it:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hy2.sh
-sudo bash hy2.sh
+curl -LO https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hysteria2.sh
+sudo bash hysteria2.sh
 ```
 
-systemd is required, so OpenWrt / Alpine / NixOS are not supported. Run it with `bash`, not `sh` (on Debian `sh` is dash and will fail).
+### VLESS REALITY / sing-box (`singbox.sh`)
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/singbox.sh)
+```
+
+systemd is required, so OpenWrt / Alpine / NixOS are not supported. Run with `bash`, not `sh` (on Debian `sh` is `dash` and will fail).
 
 ## Recover connection details
 
-On the server where Hysteria 2 is installed, run:
+- With **`hysteria2.sh`**: run the script and choose option **`2` (`Show connection info & client snippets`)** to print parameters, share URI, SingGate JSON, and MimoGate YAML at any time.
+- With **`singbox.sh`**: run the script and choose option **`5` (`Show connection info & share URIs`)**.
+- Or inspect the raw server config manually:
 
 ```bash
 sudo cat /etc/hysteria/config.yaml
 ```
 
-- **Server domain:** Use the hostname under `acme.domains`. If your client asks for SNI, use the same hostname.
-- **UDP port:** Use the number in `listen`. For example, `listen: :8443` means UDP port `8443`.
-- **Password:** Use the value under `auth.password`. The installer stores generated passwords here too.
+- **Server domain / SNI:** Use the hostname under `acme.domains`.
+- **UDP port:** Use the number in `listen` (for example, `listen: :8443` means UDP port `8443`).
+- **Password:** Use the value under `auth.password`.
 
-The configuration contains your password. Redact it before sharing the output.
+The configuration contains your credentials. Redact it before sharing the output.
 
 ## Requirements
 
 - root, on a systemd-based distribution (Debian 11+, Ubuntu 22.04 LTS+, Rocky Linux 8+, CentOS Stream 8+, ...)
-- a domain that resolves to this server. **Do not enable the Cloudflare CDN.**
-- port 80 free and reachable from the internet (ACME uses it for the HTTP challenge)
-- the firewall must allow the **UDP** port you pick, since Hysteria clients speak QUIC over UDP, not TCP
+- **For Hysteria 2:**
+  - a domain that resolves to this server (**do not enable the Cloudflare CDN**)
+  - `80/tcp` free and reachable from the internet (ACME HTTP-01 challenge)
+  - firewall allows the **UDP** port you pick (default `8443/udp`), since Hysteria 2 speaks QUIC over UDP
+- **For VLESS REALITY (`singbox.sh`):**
+  - no domain or certificate required
+  - firewall allows the **TCP** port you pick (default `443/tcp`)
 
 ## Bandwidth & Congestion Control (BBR vs Brutal)
 
-Both `hy2.sh` and `singbox.sh` follow the same Hysteria 2 bandwidth negotiation rules — the **client** decides whether to enable Brutal, and the **server** sets the upper cap:
+All three scripts (`hysteria2.sh`, `hy2.sh`, and `singbox.sh`) follow the same Hysteria 2 bandwidth negotiation rules — the **client** decides whether to enable Brutal, and the **server** sets the upper cap:
 
-| Server (`hy2.sh` / `singbox.sh`) | Client (e.g. SingGate / MimoGate) | Effective behavior |
+| Server (`hysteria2.sh` / `hy2.sh` / `singbox.sh`) | Client (e.g. SingGate / MimoGate) | Effective behavior |
 | :--- | :--- | :--- |
 | `0 / 0` (bandwidth omitted) | Not set | Bidirectional **BBR** (no Brutal) |
 | `0 / 0` (bandwidth omitted) | Set (e.g. `80 / 80` Mbps) | Bidirectional **Brutal** at the client's rate (no server cap) |
@@ -55,4 +77,5 @@ Each direction is negotiated independently: if the client only sets download ban
 
 ## Notes
 
-`index.html` is a copy of the masquerade page the script generates at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
+- `index.html` is a copy of the masquerade page generated at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
+- `hy2.sh` is kept unchanged for backward compatibility with existing links.
