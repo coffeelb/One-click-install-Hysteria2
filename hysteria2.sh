@@ -1,0 +1,531 @@
+#!/bin/bash
+#
+# Hysteria 2 one-click installer (official apernet/hysteria core, hardened)
+
+# Bash-specific features such as [[ ]] and ${var,,} cause errors in sh or dash.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "Run this script with Bash: bash hysteria2.sh" >&2
+    exit 1
+fi
+
+set -uo pipefail
+
+CONFIG_DIR=/etc/hysteria
+CONFIG_FILE=$CONFIG_DIR/config.yaml
+ACME_DIR=$CONFIG_DIR/acme
+MASQ_DIR=$CONFIG_DIR/masq
+META_FILE=$CONFIG_DIR/meta.env
+
+SERVICE=hysteria-server.service
+SYSCTL_FILE=/etc/sysctl.d/99-hysteria2-udp.conf
+INSTALLER_URL=https://get.hy2.sh/
+
+GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; CYAN=$'\033[36m'; NC=$'\033[0m'
+info()    { printf '%s[+]%s %s\n' "$GREEN" "$NC" "$*"; }
+warn()    { printf '%s[!]%s %s\n' "$YELLOW" "$NC" "$*"; }
+err()     { printf '%s[x]%s %s\n' "$RED" "$NC" "$*" >&2; }
+die()     { err "$*"; exit 1; }
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+confirm() {
+    local ans
+    read -rp "$1 [y/N]: " ans || return 1
+    [[ $ans =~ ^[Yy]$ ]]
+}
+
+trim_ws() {
+    local s=$1
+    s=${s#"${s%%[![:space:]]*}"}
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+valid_port()   { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; }
+valid_email()  { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
+valid_speed()  { [[ $1 =~ ^[0-9]+$ ]]; }
+valid_ipv4()   {
+    local IFS=. a b c d
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    read -r a b c d <<< "$1"
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
+}
+valid_ipv6()   {
+    [[ $1 == *:* && $1 =~ ^[0-9a-fA-F:]+$ && $1 =~ [0-9a-fA-F] && $1 != *:::* ]] || return 1
+    local rest=${1#*::}
+    [ "$rest" = "$1" ] || [[ $rest != *::* ]]
+}
+
+normalize_domain() {
+    local d
+    d=$(trim_ws "$1"); d=${d,,}
+    d=${d#http://}; d=${d#https://}; d=${d%%/*}; d=${d%%:*}; d=${d%.}
+    printf '%s' "$d"
+}
+
+# Escape a string as a double-quoted literal valid in both JSON and YAML.
+quote_str() {
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}; s=${s//$'\n'/\\n}
+    printf '"%s"' "$s"
+}
+
+url_encode() {
+    local LC_ALL=C s=$1 i c out=""
+    for (( i = 0; i < ${#s}; i++ )); do
+        c=${s:i:1}
+        case $c in
+            [A-Za-z0-9._~-]) out+=$c ;;
+            *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Read a KEY=VALUE entry from a metadata file without executing it.
+meta_get() {
+    [ -r "$1" ] || return 1
+    awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); f=1; exit } END { exit !f }' "$1"
+}
+
+gen_password() {
+    if has_cmd openssl; then
+        openssl rand -base64 32 | tr -d '/+=' | cut -c1-20
+    else
+        (tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null || true) | head -c 20
+        printf '\n'
+    fi
+}
+
+# Return 0 if proto/port is in use, 1 if free, or 2 if no tool is available.
+port_in_use() {
+    local flag pat="[:.]$2[[:space:]]"
+    case $1 in tcp) flag=t ;; udp) flag=u ;; *) return 2 ;; esac
+    if has_cmd ss; then
+        ss -H -"${flag}"ln 2>/dev/null | grep -qE "$pat" && return 0; return 1
+    elif has_cmd netstat; then
+        netstat -"${flag}"ln 2>/dev/null | grep -qE "$pat" && return 0; return 1
+    fi
+    return 2
+}
+
+warn_if_port_used() {
+    local proto=$1 port=$2 msg=$3 st
+    port_in_use "$proto" "$port"; st=$?
+    case $st in
+        0) warn "$msg"; confirm "Continue anyway?" || return 1 ;;
+        2) warn "Neither ss nor netstat is available. Skipping ${proto^^} port $port check." ;;
+    esac
+    return 0
+}
+
+detect_public_ip() {
+    local entry flag url ip
+    for entry in "4 https://api.ipify.org" "4 https://ifconfig.me/ip" "6 https://api64.ipify.org"; do
+        read -r flag url <<< "$entry"
+        ip=$(curl "-${flag}fsSL" --max-time 4 "$url" 2>/dev/null | tr -d '[:space:]')
+        if { [ "$flag" = 4 ] && valid_ipv4 "$ip"; } || { [ "$flag" = 6 ] && valid_ipv6 "$ip"; }; then
+            printf '%s' "$ip"; return 0
+        fi
+    done
+    return 1
+}
+
+firewall_hint() {
+    local desc=$1; shift
+    local ports=("$@") ufw_cmd="" fcmd="" p
+    warn "$desc"
+    for p in "${ports[@]}"; do
+        ufw_cmd+="${ufw_cmd:+ && }ufw allow $p"
+        fcmd+=" --add-port=$p"
+    done
+    if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        warn "ufw is active. Allow required ports: $ufw_cmd"
+    elif has_cmd firewall-cmd && systemctl is-active --quiet firewalld; then
+        warn "firewalld is active. Allow required ports:"
+        warn "  firewall-cmd --permanent${fcmd} && firewall-cmd --reload"
+    elif has_cmd iptables && iptables -S INPUT 2>/dev/null | grep -qE -- '-j (DROP|REJECT)'; then
+        warn "iptables has drop or reject rules. Allow: ${ports[*]}"
+    fi
+}
+
+# Read the service user from the systemd unit (official installer defaults to hysteria).
+service_user() {
+    local u
+    u=$(sed -n 's/^User=//p' "/etc/systemd/system/$SERVICE" 2>/dev/null | tail -n1)
+    printf '%s' "${u:-hysteria}"
+}
+
+hysteria_version() {
+    has_cmd hysteria && hysteria version 2>/dev/null | awk '/^Version:/ {print $2; exit}'
+}
+
+# Download to a temp directory so failed downloads do not silently succeed.
+run_official_installer() {
+    local tmpd rc
+    tmpd=$(mktemp -d) || { err "Could not create a temporary directory"; return 1; }
+    if ! curl -fsSL "$INSTALLER_URL" -o "$tmpd/install.sh"; then
+        rm -rf "$tmpd"
+        err "Could not download the official Hysteria 2 installer from $INSTALLER_URL."
+        return 1
+    fi
+    (cd "$tmpd" && bash "$tmpd/install.sh" "$@"); rc=$?
+    rm -rf "$tmpd"
+    return $rc
+}
+
+# Raise Linux UDP socket buffer limits to at least 16 MB for QUIC/Hysteria 2 throughput,
+# without lowering higher host settings, and persist across reboots.
+tune_udp_buffers() {
+    local target=16777216 rmem wmem
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    (( 10#${rmem:-0} < target )) && rmem=$target
+    (( 10#${wmem:-0} < target )) && wmem=$target
+
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$rmem" "$wmem" > "$SYSCTL_FILE"
+    chmod 644 "$SYSCTL_FILE"
+    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        info "Applied UDP buffer tuning ($SYSCTL_FILE): rmem_max / wmem_max >= 16 MB."
+    else
+        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+    fi
+}
+
+# Generate the YAML bandwidth block. Omit when both are 0 so clients choose BBR vs Brutal.
+bandwidth_block() {
+    local up=$1 down=$2
+    [ "$up" = "0" ] && [ "$down" = "0" ] && return 0
+    printf '\nbandwidth:\n'
+    [ "$up" != "0" ]   && printf '  up: %s mbps\n' "$up"
+    [ "$down" != "0" ] && printf '  down: %s mbps\n' "$down"
+    return 0
+}
+
+write_masq_page() {
+    local domain=$1 svcuser=$2
+    mkdir -p "$MASQ_DIR"
+    cat > "$MASQ_DIR/index.html" <<HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>$domain</title>
+<style>
+  html { color-scheme: light dark; }
+  body { max-width: 34rem; margin: 12vh auto; padding: 0 1.5rem;
+         font: 16px/1.7 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.15rem; font-weight: 600; margin: 0 0 1.25rem; }
+  p { margin: 0 0 .85rem; }
+  footer { margin-top: 3.5rem; font-size: .78rem; opacity: .55; }
+</style>
+</head>
+<body>
+<h1>$domain</h1>
+<p>This domain is reserved for future use.</p>
+<p>Nothing is currently hosted here.</p>
+<footer>&copy; $(date +%Y) $domain &middot; All rights reserved.</footer>
+</body>
+</html>
+HTML
+    chown -R "$svcuser" "$MASQ_DIR" 2>/dev/null || true
+    chmod 755 "$MASQ_DIR" && chmod 644 "$MASQ_DIR/index.html"
+}
+
+print_hy2_info() {
+    if [ ! -s "$META_FILE" ]; then
+        if [ -s "$CONFIG_FILE" ]; then
+            warn "Hysteria 2 config exists ($CONFIG_FILE) but metadata ($META_FILE) is missing."
+            warn "Inspect $CONFIG_FILE manually, or run option 1 to reconfigure."
+        else
+            warn "Hysteria 2 is not configured."
+        fi
+        return 1
+    fi
+
+    local domain port password email bw_up bw_down server_ip yaml_server bw_line sb_bw="" mg_bw=""
+    domain=$(meta_get "$META_FILE" DOMAIN);     port=$(meta_get "$META_FILE" PORT)
+    password=$(meta_get "$META_FILE" PASSWORD); email=$(meta_get "$META_FILE" EMAIL)
+    bw_up=$(meta_get "$META_FILE" BW_UP);       bw_down=$(meta_get "$META_FILE" BW_DOWN)
+    server_ip=$(meta_get "$META_FILE" SERVER_IP 2>/dev/null || true)
+    [ -n "$server_ip" ] || server_ip=$(detect_public_ip || true)
+    [ -n "$server_ip" ] || server_ip=$domain
+    [[ $server_ip == *:* ]] && yaml_server=$(quote_str "$server_ip") || yaml_server=$server_ip
+
+    if [ "${bw_up:-0}" = "0" ] && [ "${bw_down:-0}" = "0" ]; then
+        bw_line="Unlimited (no server cap; client controls BBR vs Brutal)"
+    else
+        bw_line="${bw_up:-0} Mbps server upload (client download) / ${bw_down:-0} Mbps server download (client upload)"
+        [ "${bw_down:-0}" != "0" ] && sb_bw+=$'\n'"  \"up_mbps\": $bw_down," && mg_bw+=$'\n'"    up: \"$bw_down Mbps\""
+        [ "${bw_up:-0}" != "0" ]   && sb_bw+=$'\n'"  \"down_mbps\": $bw_up," && mg_bw+=$'\n'"    down: \"$bw_up Mbps\""
+    fi
+
+    cat <<EOF
+${CYAN}[Hysteria 2 (Official Core)]${NC}
+  Server IP      : $server_ip
+  Domain / SNI   : $domain
+  Port           : $port/udp
+  Password       : $password
+  ACME email     : $email
+  Config         : $CONFIG_FILE
+  Masquerade page: $MASQ_DIR/index.html
+  Bandwidth      : $bw_line
+  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}#$(url_encode "$domain")
+
+  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
+{
+  "type": "hysteria2",
+  "tag": "main-out",
+  "server": $(quote_str "$server_ip"),
+  "server_port": $port,
+  "password": $(quote_str "$password"),${sb_bw}
+  "tls": {
+    "enabled": true,
+    "server_name": $(quote_str "$domain")
+  }
+}
+
+  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
+  - name: main-out
+    type: hysteria2
+    server: $yaml_server
+    port: $port
+    password: $(quote_str "$password")${mg_bw}
+    sni: $domain
+    skip-cert-verify: false
+EOF
+}
+
+do_install() {
+    local port domain email password bw_up bw_down bak="" svcuser server_ip i ok=0
+
+    echo
+    info "Hysteria 2 installation wizard (press Enter to accept defaults)"
+
+    if systemctl is-active --quiet sing-box.service 2>/dev/null && [ -s /etc/sing-box/10-hysteria2.json ]; then
+        warn "sing-box.service currently has an active Hysteria 2 config (/etc/sing-box/10-hysteria2.json)."
+        warn "Running both on the same UDP port or port 80 (ACME) will conflict."
+        confirm "Continue anyway?" || return 0
+    fi
+
+    read -rp "UDP port (default 8443): " port || return 0
+    port=$(trim_ws "${port:-8443}")
+    valid_port "$port" || { err "Invalid port: $port"; return 1; }
+    port=$((10#$port))
+
+    read -rp "Domain name (must resolve to this server's IP with CDN disabled): " domain || return 0
+    domain=$(normalize_domain "$domain")
+    valid_domain "$domain" || { err "Invalid domain: $domain (e.g. us.example.com)"; return 1; }
+
+    read -rp "ACME email address (default admin@$domain): " email || return 0
+    email=$(trim_ws "${email:-admin@$domain}")
+    valid_email "$email" || { err "Invalid email address: $email"; return 1; }
+
+    read -rp "Password (leave blank to generate a strong random password): " password || return 0
+    if [ -z "$password" ]; then
+        password=$(gen_password)
+        info "Generated password: $password"
+    fi
+
+    read -rp "Server upload / client download (integer Mbps, default 0 for unlimited): " bw_up || return 0
+    bw_up=$(trim_ws "${bw_up:-0}")
+    valid_speed "$bw_up" || { err "Invalid bandwidth: $bw_up (use a non-negative integer)"; return 1; }
+    bw_up=$((10#$bw_up))
+
+    read -rp "Server download / client upload (integer Mbps, default 0 for unlimited): " bw_down || return 0
+    bw_down=$(trim_ws "${bw_down:-0}")
+    valid_speed "$bw_down" || { err "Invalid bandwidth: $bw_down (use a non-negative integer)"; return 1; }
+    bw_down=$((10#$bw_down))
+
+    warn_if_port_used tcp 80 "TCP port 80 is in use; the ACME HTTP-01 challenge may fail." || return 0
+    warn_if_port_used udp "$port" "UDP port $port is in use (expected if reconfiguring Hysteria 2)." || return 0
+
+    if [ -s "$CONFIG_FILE" ]; then
+        bak="${CONFIG_FILE}.$(date +%Y%m%d-%H%M%S).bak"
+        cp -a "$CONFIG_FILE" "$bak" && info "Backed up previous configuration to $bak"
+    fi
+
+    info "Running the official Hysteria 2 installer ($INSTALLER_URL) ..."
+    run_official_installer || die "The official Hysteria 2 installer failed."
+    tune_udp_buffers
+
+    svcuser=$(service_user)
+    mkdir -p "$CONFIG_DIR" "$ACME_DIR"
+    chown -R "$svcuser" "$ACME_DIR" 2>/dev/null \
+        || warn "Could not set owner of $ACME_DIR to $svcuser. ACME may fail."
+    chmod 700 "$ACME_DIR"
+    chmod 755 "$CONFIG_DIR"
+
+    install -m 600 /dev/null "$CONFIG_FILE"
+    cat > "$CONFIG_FILE" <<EOF
+listen: :$port
+$(bandwidth_block "$bw_up" "$bw_down")
+
+acme:
+  domains:
+    - $domain
+  email: $email
+  dir: $ACME_DIR
+  type: http
+
+auth:
+  type: password
+  password: $(quote_str "$password")
+
+masquerade:
+  type: file
+  file:
+    dir: $MASQ_DIR
+EOF
+
+    chown "$svcuser" "$CONFIG_FILE" 2>/dev/null \
+        || { chmod 644 "$CONFIG_FILE"; warn "Could not set owner of $CONFIG_FILE to $svcuser; permissions set to 644."; }
+    write_masq_page "$domain" "$svcuser"
+
+    server_ip=$(detect_public_ip || true)
+    install -m 600 -o root -g root /dev/null "$META_FILE"
+    printf 'SERVER_IP=%s\nDOMAIN=%s\nPORT=%s\nPASSWORD=%s\nEMAIL=%s\nBW_UP=%s\nBW_DOWN=%s\n' \
+        "$server_ip" "$domain" "$port" "$password" "$email" "$bw_up" "$bw_down" > "$META_FILE"
+
+    systemctl enable "$SERVICE" >/dev/null 2>&1
+    info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
+    systemctl restart "$SERVICE"
+
+    for i in $(seq 1 30); do
+        if systemctl is-active --quiet "$SERVICE" \
+            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
+            ok=1; break
+        fi
+        systemctl is-failed --quiet "$SERVICE" && break
+        sleep 2
+    done
+
+    echo
+    if [ "$ok" = 1 ]; then
+        info "Hysteria 2 installation complete. Service is active and certificate issued."
+        print_hy2_info
+    else
+        err "Service failed to start or obtain an ACME certificate within 60 seconds. Recent logs:"
+        journalctl -u "$SERVICE" -n 30 --no-pager 2>/dev/null || true
+        echo
+        warn "Check DNS, TCP port 80 reachability, Cloudflare CDN (must be off), and firewall rules."
+        warn "Configuration saved to $CONFIG_FILE. After fixing, run: systemctl restart $SERVICE"
+    fi
+    firewall_hint "Hysteria 2 uses ${port}/udp; ACME HTTP-01 requires 80/tcp." "80/tcp" "${port}/udp"
+    echo
+}
+
+do_service_action() {
+    local action=$1
+    systemctl cat "$SERVICE" >/dev/null 2>&1 || { warn "$SERVICE is not installed."; return 1; }
+    if [ "$action" != "stop" ] && [ ! -s "$CONFIG_FILE" ]; then
+        warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1
+    fi
+    systemctl "$action" "$SERVICE" \
+        && info "Service action succeeded: systemctl $action $SERVICE" \
+        || { err "Service action failed: systemctl $action $SERVICE"; return 1; }
+}
+
+do_toggle_autostart() {
+    systemctl cat "$SERVICE" >/dev/null 2>&1 || { warn "$SERVICE is not installed."; return 1; }
+    if systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
+        systemctl disable "$SERVICE" && info "Disabled startup at boot for $SERVICE"
+    else
+        systemctl enable "$SERVICE" && info "Enabled startup at boot for $SERVICE"
+    fi
+}
+
+do_upgrade() {
+    info "Upgrading Hysteria 2 via the official installer ($INSTALLER_URL) ..."
+    run_official_installer || { err "Upgrade failed."; return 1; }
+    tune_udp_buffers
+    if [ -s "$CONFIG_FILE" ]; then
+        systemctl restart "$SERVICE" \
+            && info "Upgraded to Hysteria 2 $(hysteria_version) and restarted $SERVICE." \
+            || { err "Upgraded, but restarting $SERVICE failed."; return 1; }
+    else
+        info "Upgraded to Hysteria 2 $(hysteria_version)."
+    fi
+}
+
+do_uninstall() {
+    local svcuser
+    svcuser=$(service_user)
+    confirm "Uninstall Hysteria 2 completely? This deletes the binary, $CONFIG_DIR, $SYSCTL_FILE, and user $svcuser." \
+        || { warn "Uninstall canceled"; return 0; }
+
+    info "Running the official uninstaller ..."
+    run_official_installer --remove || warn "The official uninstaller returned nonzero; continuing cleanup."
+
+    rm -rf "$CONFIG_DIR"
+    rm -f "$SYSCTL_FILE" "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
+          /etc/systemd/system/multi-user.target.wants/hysteria-server@*.service
+    id "$svcuser" >/dev/null 2>&1 && userdel -r "$svcuser" 2>/dev/null || true
+    systemctl daemon-reload
+    info "Uninstall complete."
+}
+
+print_menu() {
+    local svc_state="not installed" cfg_state="not configured" ver p d
+    if has_cmd hysteria; then
+        ver=$(hysteria_version)
+        systemctl is-active --quiet "$SERVICE" 2>/dev/null \
+            && svc_state="${GREEN}active${NC} (${ver:-installed})" \
+            || svc_state="${YELLOW}inactive${NC} (${ver:-installed})"
+    fi
+    if [ -s "$CONFIG_FILE" ]; then
+        p=$(meta_get "$META_FILE" PORT 2>/dev/null || sed -n 's/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p' "$CONFIG_FILE" | head -n1)
+        d=$(meta_get "$META_FILE" DOMAIN 2>/dev/null || true)
+        cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC}"
+    fi
+
+    cat <<EOF
+Hysteria 2 One-Click Installer (Official Core, Hardened)
+========================================================
+Service : $svc_state
+Config  : $cfg_state
+
+--- Configuration ---
+1. Install / Reconfigure Hysteria 2
+2. Show connection info & client snippets
+
+--- Service ---
+3. Start Hysteria 2
+4. Stop Hysteria 2
+5. Restart Hysteria 2
+6. Toggle startup at boot
+7. Upgrade Hysteria 2
+8. Uninstall Hysteria 2 completely
+0. Exit
+EOF
+}
+
+main() {
+    [ "$(id -u)" -eq 0 ] || die "Run as root: sudo bash hysteria2.sh"
+    has_cmd curl      || die "curl is required. Install it first (e.g. apt -y install curl)."
+    has_cmd systemctl || die "This script requires systemd. OpenWrt, Alpine, and NixOS are unsupported."
+    [ -t 0 ] || warn "The interactive menu requires terminal input. Use bash <(curl ...) instead of curl | bash."
+
+    local choice
+    while true; do
+        print_menu
+        read -rp "Select an option [0-8]: " choice || exit 0
+        case $choice in
+            1) do_install ;;
+            2) echo; print_hy2_info ;;
+            3) do_service_action start ;;
+            4) do_service_action stop ;;
+            5) do_service_action restart ;;
+            6) do_toggle_autostart ;;
+            7) do_upgrade ;;
+            8) do_uninstall ;;
+            0) echo "Exiting"; exit 0 ;;
+            *) warn "Invalid option: $choice" ;;
+        esac
+        echo
+    done
+}
+
+main
