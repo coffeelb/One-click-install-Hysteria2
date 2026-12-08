@@ -305,9 +305,50 @@ write_outbound_mode() {
     mv -f "$tmp" "$cfg"
 }
 
+# Report whether top-level ignoreClientBandwidth is enabled (on|off).
+detect_ignore_bw() {
+    [ -r "${1:-$CONFIG_FILE}" ] && grep -qiE '^ignoreClientBandwidth:[[:space:]]*true([[:space:]]*(#.*)?)?$' "${1:-$CONFIG_FILE}" \
+        && printf 'on' || printf 'off'
+}
+
+write_ignore_bw() {
+    local target=$1 cfg=${2:-$CONFIG_FILE} tmp
+    tmp=$(mktemp "${cfg}.XXXXXX") || return 1
+    awk '
+        tolower($0) ~ /^ignoreclientbandwidth:/ { skip_blank = (n > 0 && lines[n] ~ /^[[:space:]]*$/); next }
+        skip_blank && /^[[:space:]]*$/ { skip_blank = 0; next }
+        { skip_blank = 0; lines[++n] = $0 }
+        END { while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print lines[i] }
+    ' "$cfg" > "$tmp" || { rm -f "$tmp"; return 1; }
+    [ "$target" = "on" ] && printf '\nignoreClientBandwidth: true\n' >> "$tmp"
+    chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+    chown --reference="$cfg" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$cfg"
+}
+
+apply_config_change() {
+    local msg=$1; shift
+    local bak
+    bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") && cp -a "$CONFIG_FILE" "$bak" || { rm -f "${bak:-}"; err "Backup failed."; return 1; }
+    if ! "$@"; then
+        mv -f "$bak" "$CONFIG_FILE"; err "Failed to update $CONFIG_FILE."; return 1
+    fi
+    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+        if systemctl restart "$SERVICE" && sleep 1 && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+            info "$msg (restarted $SERVICE)."
+        else
+            mv -f "$bak" "$CONFIG_FILE"; systemctl restart "$SERVICE" 2>/dev/null || true
+            err "Restart failed; restored previous $CONFIG_FILE."; return 1
+        fi
+    else
+        info "$msg."
+    fi
+    rm -f "$bak"
+}
+
 do_outbound_mode() {
     [ -s "$CONFIG_FILE" ] || { warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1; }
-    local cur choice mode bak
+    local cur choice mode
     cur=$(detect_outbound_mode "$CONFIG_FILE")
     echo
     info "Current outbound IP mode: $cur"
@@ -319,22 +360,15 @@ do_outbound_mode() {
     esac
     [ "$cur" = "$mode" ] && { info "Outbound IP mode is already $mode."; return 0; }
     [ "$cur" = "custom" ] && { warn "Custom outbounds detected in $CONFIG_FILE."; confirm "Overwrite it?" || return 0; }
+    apply_config_change "Outbound IP mode set to $mode" write_outbound_mode "$mode" "$CONFIG_FILE"
+}
 
-    bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") && cp -a "$CONFIG_FILE" "$bak" || { rm -f "${bak:-}"; err "Backup failed."; return 1; }
-    if ! write_outbound_mode "$mode" "$CONFIG_FILE"; then
-        mv -f "$bak" "$CONFIG_FILE"; err "Failed to update $CONFIG_FILE."; return 1
-    fi
-    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
-        if systemctl restart "$SERVICE" && sleep 1 && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
-            info "Outbound IP mode set to $mode and restarted $SERVICE."
-        else
-            mv -f "$bak" "$CONFIG_FILE"; systemctl restart "$SERVICE" 2>/dev/null || true
-            err "Restart failed; restored previous $CONFIG_FILE."; return 1
-        fi
-    else
-        info "Outbound IP mode set to $mode in $CONFIG_FILE."
-    fi
-    rm -f "$bak"
+do_toggle_ignore_bw() {
+    [ -s "$CONFIG_FILE" ] || { warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1; }
+    local cur next
+    cur=$(detect_ignore_bw "$CONFIG_FILE")
+    [ "$cur" = "on" ] && next=off || next=on
+    apply_config_change "ignoreClientBandwidth set to $next" write_ignore_bw "$next" "$CONFIG_FILE"
 }
 
 write_masq_page() {
@@ -408,6 +442,7 @@ ${CYAN}[Hysteria 2 (Official Core)]${NC}
   Masquerade page: $MASQ_DIR/index.html
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$CONFIG_FILE")
+  Force BBR      : $(detect_ignore_bw "$CONFIG_FILE")
   Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}#$(url_encode "$domain")
 
   ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
@@ -434,8 +469,22 @@ ${CYAN}[Hysteria 2 (Official Core)]${NC}
 EOF
 }
 
+wait_acme_cert() {
+    local domain=$1 i
+    systemctl restart "$SERVICE"
+    for i in $(seq 1 30); do
+        if systemctl is-active --quiet "$SERVICE" \
+            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
+            return 0
+        fi
+        systemctl is-failed --quiet "$SERVICE" && return 1
+        sleep 2
+    done
+    return 1
+}
+
 do_install() {
-    local port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto i ok=0
+    local port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto prev_ignore_bw=off ok=0
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -480,6 +529,7 @@ do_install() {
 
     if [ -s "$CONFIG_FILE" ]; then
         prev_outbound=$(detect_outbound_mode "$CONFIG_FILE")
+        prev_ignore_bw=$(detect_ignore_bw "$CONFIG_FILE")
         bak="${CONFIG_FILE}.$(date +%Y%m%d-%H%M%S).bak"
         cp -a "$CONFIG_FILE" "$bak" && info "Backed up previous configuration to $bak"
     fi
@@ -515,6 +565,10 @@ masquerade:
   file:
     dir: $MASQ_DIR
 EOF
+    if [ "$prev_ignore_bw" = "on" ]; then
+        printf '\nignoreClientBandwidth: true\n' >> "$CONFIG_FILE"
+        info "Preserved ignoreClientBandwidth: true."
+    fi
     case $prev_outbound in
         46|4|64|6)
             outbound_block "$prev_outbound" >> "$CONFIG_FILE"
@@ -533,25 +587,30 @@ EOF
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
-    systemctl restart "$SERVICE"
-
-    for i in $(seq 1 30); do
-        if systemctl is-active --quiet "$SERVICE" \
-            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
-            ok=1; break
+    if wait_acme_cert "$domain"; then
+        ok=1
+    else
+        err "Failed to obtain an ACME certificate via Let's Encrypt. Recent logs:"
+        journalctl -u "$SERVICE" -n 20 --no-pager 2>/dev/null || true
+        echo
+        if confirm "Retry ACME certificate issuance using ZeroSSL instead?"; then
+            sed -i '/^  type: http$/a\  ca: zerossl' "$CONFIG_FILE"
+            info "Switched ACME CA to ZeroSSL; waiting up to 60 seconds for certificate issuance ..."
+            if wait_acme_cert "$domain"; then
+                ok=1
+            else
+                err "ZeroSSL certificate issuance also failed. Recent logs:"
+                journalctl -u "$SERVICE" -n 20 --no-pager 2>/dev/null || true
+                echo
+            fi
         fi
-        systemctl is-failed --quiet "$SERVICE" && break
-        sleep 2
-    done
+    fi
 
     echo
     if [ "$ok" = 1 ]; then
         info "Hysteria 2 installation complete. Service is active and certificate issued."
         print_hy2_info
     else
-        err "Service failed to start or obtain an ACME certificate within 60 seconds. Recent logs:"
-        journalctl -u "$SERVICE" -n 30 --no-pager 2>/dev/null || true
-        echo
         warn "Check DNS, TCP port 80 reachability, Cloudflare CDN (must be off), and firewall rules."
         warn "Configuration saved to $CONFIG_FILE. After fixing, run: systemctl restart $SERVICE"
     fi
@@ -609,8 +668,14 @@ do_uninstall() {
     info "Uninstall complete."
 }
 
+do_show_config() {
+    [ -s "$CONFIG_FILE" ] || { warn "Hysteria 2 is not configured yet ($CONFIG_FILE missing)."; return 1; }
+    printf '\n%s[%s]%s\n' "$CYAN" "$CONFIG_FILE" "$NC"
+    cat "$CONFIG_FILE"
+}
+
 print_menu() {
-    local svc_state="not installed" cfg_state="not configured" ver p d ob cc rmem wmem
+    local svc_state="not installed" cfg_state="not configured" ver p d ob fbbr cc rmem wmem
     if has_cmd hysteria; then
         ver=$(hysteria_version)
         systemctl is-active --quiet "$SERVICE" 2>/dev/null \
@@ -621,7 +686,8 @@ print_menu() {
         p=$(meta_get "$META_FILE" PORT 2>/dev/null || sed -n 's/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p' "$CONFIG_FILE" | head -n1)
         d=$(meta_get "$META_FILE" DOMAIN 2>/dev/null || true)
         ob=$(detect_outbound_mode "$CONFIG_FILE")
-        cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC} | Outbound [${ob}]"
+        fbbr=$(detect_ignore_bw "$CONFIG_FILE")
+        cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC} | Outbound [${ob}] | ForceBBR [${fbbr}]"
     fi
     cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
     rmem=$(fmt_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")
@@ -637,20 +703,22 @@ Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 --- Configuration ---
 1. Install / Reconfigure Hysteria 2
 2. Show connection info & client snippets
-3. Set outbound IP preference (auto / 46 / 4 / 64 / 6)
+3. Show server config ($CONFIG_FILE)
+4. Set outbound IP preference (auto / 46 / 4 / 64 / 6)
+5. Toggle ignoreClientBandwidth (force bidirectional BBR)
 
 --- Service ---
-4. Start Hysteria 2
-5. Stop Hysteria 2
-6. Restart Hysteria 2
-7. Toggle startup at boot
-8. Upgrade Hysteria 2
-9. Uninstall Hysteria 2 completely
+6. Start Hysteria 2
+7. Stop Hysteria 2
+8. Restart Hysteria 2
+9. Toggle startup at boot
+10. Upgrade Hysteria 2
+11. Uninstall Hysteria 2 completely
 
 --- System Tuning (Optional) ---
-10. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
-11. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
-12. Remove custom sysctl tuning
+12. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
+13. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+14. Remove custom sysctl tuning
 0. Exit
 EOF
 }
@@ -664,20 +732,22 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-12]: " choice || exit 0
+        read -rp "Select an option [0-14]: " choice || exit 0
         case $choice in
             1)  do_install ;;
             2)  echo; print_hy2_info ;;
-            3)  do_outbound_mode ;;
-            4)  do_service_action start ;;
-            5)  do_service_action stop ;;
-            6)  do_service_action restart ;;
-            7)  do_toggle_autostart ;;
-            8)  do_upgrade ;;
-            9)  do_uninstall ;;
-            10) do_tune_udp ;;
-            11) do_tune_tcp_bbr ;;
-            12) do_remove_tuning ;;
+            3)  do_show_config ;;
+            4)  do_outbound_mode ;;
+            5)  do_toggle_ignore_bw ;;
+            6)  do_service_action start ;;
+            7)  do_service_action stop ;;
+            8)  do_service_action restart ;;
+            9)  do_toggle_autostart ;;
+            10) do_upgrade ;;
+            11) do_uninstall ;;
+            12) do_tune_udp ;;
+            13) do_tune_tcp_bbr ;;
+            14) do_remove_tuning ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac

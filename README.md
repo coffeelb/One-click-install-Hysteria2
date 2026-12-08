@@ -6,7 +6,7 @@ Hardened Bash one-click installers for **Hysteria 2** (default, official `aperne
 
 | Script | Core | Purpose |
 | :--- | :--- | :--- |
-| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
+| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free, optional ZeroSSL fallback), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignoreClientBandwidth` toggle (forces bidirectional BBR), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
 | **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or Hysteria 2, with kernel TCP BBR + `fq` and ≥16 MB TCP/UDP buffer tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
 
 > **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP, most stable on lossy links) and **`singbox.sh`** for VLESS REALITY on `443/tcp`. Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
@@ -72,7 +72,7 @@ Both `hysteria2.sh` and `singbox.sh` follow the same Hysteria 2 bandwidth negoti
 | Set (e.g. `100 / 100` Mbps) | Not set | Bidirectional **BBR** (client did not declare bandwidth) |
 | Set (e.g. `100 / 100` Mbps) | Set (e.g. `80 / 80` Mbps) | Bidirectional **Brutal** capped at `min(server, client)` per direction |
 
-Each direction is negotiated independently: if the client only sets download bandwidth (`down_mbps`) and omits upload (`up_mbps`), download uses Brutal while upload uses BBR.
+Each direction is negotiated independently: if the client only sets download bandwidth (`down_mbps`) and omits upload (`up_mbps`), download uses Brutal while upload uses BBR. With `hysteria2.sh`, option **`5` (`Toggle ignoreClientBandwidth`)** adds top-level `ignoreClientBandwidth: true` to force bidirectional pure **BBR** (`tx: 0`) regardless of client bandwidth settings.
 
 ## Notes
 
