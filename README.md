@@ -6,7 +6,7 @@ Hardened Bash one-click installers for **Hysteria 2** (default, official `aperne
 
 | Script | Core | Purpose |
 | :--- | :--- | :--- |
-| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free), static masquerade page, automatic ≥16 MB UDP buffer tuning, live status menu, and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
+| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free), static masquerade page, live status menu, optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
 | **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or Hysteria 2, with kernel TCP BBR + `fq` and ≥16 MB TCP/UDP buffer tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
 
 > **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP, most stable on lossy links) and **`singbox.sh`** for VLESS REALITY on `443/tcp`. Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.

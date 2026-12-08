@@ -17,7 +17,7 @@ MASQ_DIR=$CONFIG_DIR/masq
 META_FILE=$CONFIG_DIR/meta.env
 
 SERVICE=hysteria-server.service
-SYSCTL_FILE=/etc/sysctl.d/99-hysteria2-udp.conf
+SYSCTL_FILE=/etc/sysctl.d/99-hysteria2-net.conf
 INSTALLER_URL=https://get.hy2.sh/
 
 GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; CYAN=$'\033[36m'; NC=$'\033[0m'
@@ -173,23 +173,81 @@ run_official_installer() {
     return $rc
 }
 
-# Raise Linux UDP socket buffer limits to at least 16 MB for QUIC/Hysteria 2 throughput,
-# without lowering higher host settings, and persist across reboots.
-tune_udp_buffers() {
+fmt_bytes() {
+    local b=${1:-0}
+    if (( 10#$b >= 1048576 )); then
+        printf '%d MB' $(( 10#$b / 1048576 ))
+    elif (( 10#$b >= 1024 )); then
+        printf '%d KB' $(( 10#$b / 1024 ))
+    else
+        printf '%s B' "$b"
+    fi
+}
+
+apply_sysctl_file() {
+    local content=$1 desc=$2
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    printf '%s' "$content" > "$SYSCTL_FILE"
+    chmod 644 "$SYSCTL_FILE"
+    rm -f /etc/sysctl.d/99-hysteria2-udp.conf
+    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        info "Applied $desc ($SYSCTL_FILE)."
+        if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+            systemctl restart "$SERVICE" && info "Restarted $SERVICE so new socket buffers take effect."
+        fi
+    else
+        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+        return 1
+    fi
+}
+
+# Menu option: raise UDP/socket rmem_max & wmem_max to >=16 MB (QUIC / Hysteria 2).
+do_tune_udp() {
     local target=16777216 rmem wmem
     rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
     wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
     (( 10#${rmem:-0} < target )) && rmem=$target
     (( 10#${wmem:-0} < target )) && wmem=$target
+    apply_sysctl_file "net.core.rmem_max = ${rmem}"$'\n'"net.core.wmem_max = ${wmem}"$'\n' \
+        "16 MB UDP buffer tuning"
+}
 
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    printf 'net.core.rmem_max = %s\nnet.core.wmem_max = %s\n' "$rmem" "$wmem" > "$SYSCTL_FILE"
-    chmod 644 "$SYSCTL_FILE"
-    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-        info "Applied UDP buffer tuning ($SYSCTL_FILE): rmem_max / wmem_max >= 16 MB."
+# Menu option: enable kernel TCP BBR + fq and raise TCP/UDP buffers to >=16 MB.
+do_tune_tcp_bbr() {
+    local target=16777216 rmem wmem tr_max tw_max lines=""
+    has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
+
+    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        lines+="net.core.default_qdisc = fq"$'\n'"net.ipv4.tcp_congestion_control = bbr"$'\n'
     else
-        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+        warn "Kernel TCP BBR is unavailable on this kernel; applying 16 MB TCP/UDP buffers only."
     fi
+
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    tr_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || echo 0)
+    tw_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)
+    (( 10#${rmem:-0} < target ))   && rmem=$target
+    (( 10#${wmem:-0} < target ))   && wmem=$target
+    (( 10#${tr_max:-0} < target )) && tr_max=$target
+    (( 10#${tw_max:-0} < target )) && tw_max=$target
+
+    lines+="net.core.rmem_max = $rmem"$'\n'
+    lines+="net.core.wmem_max = $wmem"$'\n'
+    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
+    lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
+
+    apply_sysctl_file "$lines" "kernel TCP BBR/fq + 16 MB TCP/UDP buffer tuning"
+}
+
+do_remove_tuning() {
+    if [ ! -f "$SYSCTL_FILE" ] && [ ! -f /etc/sysctl.d/99-hysteria2-udp.conf ]; then
+        warn "No custom Hysteria 2 sysctl tuning file is installed."
+        return 0
+    fi
+    rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-hysteria2-udp.conf
+    has_cmd sysctl && sysctl --system >/dev/null 2>&1 || true
+    info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
 }
 
 # Generate the YAML bandwidth block. Omit when both are 0 so clients choose BBR vs Brutal.
@@ -349,7 +407,6 @@ do_install() {
 
     info "Running the official Hysteria 2 installer ($INSTALLER_URL) ..."
     run_official_installer || die "The official Hysteria 2 installer failed."
-    tune_udp_buffers
 
     svcuser=$(service_user)
     mkdir -p "$CONFIG_DIR" "$ACME_DIR"
@@ -440,7 +497,6 @@ do_toggle_autostart() {
 do_upgrade() {
     info "Upgrading Hysteria 2 via the official installer ($INSTALLER_URL) ..."
     run_official_installer || { err "Upgrade failed."; return 1; }
-    tune_udp_buffers
     if [ -s "$CONFIG_FILE" ]; then
         systemctl restart "$SERVICE" \
             && info "Upgraded to Hysteria 2 $(hysteria_version) and restarted $SERVICE." \
@@ -453,14 +509,15 @@ do_upgrade() {
 do_uninstall() {
     local svcuser
     svcuser=$(service_user)
-    confirm "Uninstall Hysteria 2 completely? This deletes the binary, $CONFIG_DIR, $SYSCTL_FILE, and user $svcuser." \
+    confirm "Uninstall Hysteria 2 completely? This deletes the binary, $CONFIG_DIR, custom sysctl tuning (if any), and user $svcuser." \
         || { warn "Uninstall canceled"; return 0; }
 
     info "Running the official uninstaller ..."
     run_official_installer --remove || warn "The official uninstaller returned nonzero; continuing cleanup."
 
     rm -rf "$CONFIG_DIR"
-    rm -f "$SYSCTL_FILE" "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
+    rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-hysteria2-udp.conf \
+          "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
           /etc/systemd/system/multi-user.target.wants/hysteria-server@*.service
     id "$svcuser" >/dev/null 2>&1 && userdel -r "$svcuser" 2>/dev/null || true
     systemctl daemon-reload
@@ -468,7 +525,7 @@ do_uninstall() {
 }
 
 print_menu() {
-    local svc_state="not installed" cfg_state="not configured" ver p d
+    local svc_state="not installed" cfg_state="not configured" ver p d cc rmem wmem
     if has_cmd hysteria; then
         ver=$(hysteria_version)
         systemctl is-active --quiet "$SERVICE" 2>/dev/null \
@@ -480,12 +537,16 @@ print_menu() {
         d=$(meta_get "$META_FILE" DOMAIN 2>/dev/null || true)
         cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC}"
     fi
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    rmem=$(fmt_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")
+    wmem=$(fmt_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")
 
     cat <<EOF
 Hysteria 2 One-Click Installer (Official Core, Hardened)
 ========================================================
 Service : $svc_state
 Config  : $cfg_state
+Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 
 --- Configuration ---
 1. Install / Reconfigure Hysteria 2
@@ -498,6 +559,11 @@ Config  : $cfg_state
 6. Toggle startup at boot
 7. Upgrade Hysteria 2
 8. Uninstall Hysteria 2 completely
+
+--- System Tuning (Optional) ---
+9. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
+10. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+11. Remove custom sysctl tuning
 0. Exit
 EOF
 }
@@ -511,18 +577,21 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-8]: " choice || exit 0
+        read -rp "Select an option [0-11]: " choice || exit 0
         case $choice in
-            1) do_install ;;
-            2) echo; print_hy2_info ;;
-            3) do_service_action start ;;
-            4) do_service_action stop ;;
-            5) do_service_action restart ;;
-            6) do_toggle_autostart ;;
-            7) do_upgrade ;;
-            8) do_uninstall ;;
-            0) echo "Exiting"; exit 0 ;;
-            *) warn "Invalid option: $choice" ;;
+            1)  do_install ;;
+            2)  echo; print_hy2_info ;;
+            3)  do_service_action start ;;
+            4)  do_service_action stop ;;
+            5)  do_service_action restart ;;
+            6)  do_toggle_autostart ;;
+            7)  do_upgrade ;;
+            8)  do_uninstall ;;
+            9)  do_tune_udp ;;
+            10) do_tune_tcp_bbr ;;
+            11) do_remove_tuning ;;
+            0)  echo "Exiting"; exit 0 ;;
+            *)  warn "Invalid option: $choice" ;;
         esac
         echo
     done
