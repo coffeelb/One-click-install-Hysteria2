@@ -50,7 +50,10 @@ valid_ipv6()   {
     local rest=${1#*::}
     [ "$rest" = "$1" ] || [[ $rest != *::* ]]
 }
-valid_host()   { valid_ipv4 "$1" || valid_ipv6 "$1" || valid_domain "$1"; }
+valid_host()     { valid_ipv4 "$1" || valid_ipv6 "$1" || valid_domain "$1"; }
+valid_uuid()     { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+valid_short_id() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
+valid_privkey()  { [[ $1 =~ ^[A-Za-z0-9_-]{42,44}={0,2}$ ]]; }
 
 normalize_domain() {
     local d
@@ -278,9 +281,10 @@ print_vless_info() {
         return 1
     fi
 
-    local host port uuid sni pubkey sid remark yaml_host
+    local host port uuid sni privkey pubkey sid remark yaml_host
     host=$(meta_get "$META_FILE" HOST);         port=$(meta_get "$META_FILE" PORT)
     uuid=$(meta_get "$META_FILE" UUID);         sni=$(meta_get "$META_FILE" SNI)
+    privkey=$(meta_get "$META_FILE" PRIVATE_KEY 2>/dev/null || sed -n 's/.*"privateKey":[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" 2>/dev/null | head -n1)
     pubkey=$(meta_get "$META_FILE" PUBLIC_KEY); sid=$(meta_get "$META_FILE" SHORT_ID)
     remark=$(meta_get "$META_FILE" REMARK)
     [[ $host == *:* ]] && yaml_host=$(quote_str "$host") || yaml_host=$host
@@ -294,6 +298,7 @@ ${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
   Security       : reality
   SNI / Target   : $sni (handshake $sni:443)
   Fingerprint    : chrome
+  Private Key    : ${privkey:-<inspect $CONFIG_FILE>}
   Public Key     : $pubkey
   Short ID       : $sid
   Config         : $CONFIG_FILE
@@ -377,6 +382,24 @@ do_install() {
     read -rp "Node remark / label (default VLESS-$host): " remark || return 0
     remark=$(trim_ws "${remark:-VLESS-$host}")
 
+    read -rp "UUID (leave blank to generate random): " uuid || return 0
+    uuid=$(trim_ws "$uuid"); uuid=${uuid,,}
+    if [ -n "$uuid" ]; then
+        valid_uuid "$uuid" || { err "Invalid UUID: $uuid (expected 8-4-4-4-12 hex)"; return 1; }
+    fi
+
+    read -rp "REALITY private key (leave blank to generate new; fixed private key yields fixed public key): " privkey || return 0
+    privkey=$(trim_ws "$privkey")
+    if [ -n "$privkey" ]; then
+        valid_privkey "$privkey" || { err "Invalid REALITY private key format (expected base64url from xray x25519)"; return 1; }
+    fi
+
+    read -rp "REALITY short ID (2-16 even-length hex chars, leave blank to generate random): " sid || return 0
+    sid=$(trim_ws "$sid"); sid=${sid,,}
+    if [ -n "$sid" ]; then
+        valid_short_id "$sid" || { err "Invalid short ID: $sid (use 2-16 even-length hex chars)"; return 1; }
+    fi
+
     warn_if_port_used tcp "$port" "TCP port $port is in use (expected if reconfiguring Xray)." || return 0
 
     if [ -s "$CONFIG_FILE" ]; then
@@ -388,11 +411,15 @@ do_install() {
     run_official_installer install --without-geodata || die "The official Xray-core installer failed."
     has_cmd xray || die "xray binary not found after installation."
 
-    uuid=$(xray uuid) || die "Failed to generate UUID."
-    kp=$(xray x25519) || die "Failed to generate X25519 REALITY keypair."
+    [ -n "$uuid" ] || uuid=$(xray uuid) || die "Failed to generate UUID."
+    if [ -n "$privkey" ]; then
+        kp=$(xray x25519 -i "$privkey") || die "Failed to derive public key from private key."
+    else
+        kp=$(xray x25519) || die "Failed to generate X25519 REALITY keypair."
+    fi
     read -r privkey pubkey <<< "$(printf '%s\n' "$kp" | parse_x25519)"
-    [ -n "${privkey:-}" ] && [ -n "${pubkey:-}" ] || die "Could not parse xray x25519 output."
-    sid=$(gen_short_id)
+    [ -n "${privkey:-}" ] && [ -n "${pubkey:-}" ] || { err "Invalid X25519 private key or unexpected xray x25519 output."; return 1; }
+    [ -n "$sid" ] || sid=$(gen_short_id)
 
     listen_addr=$(detect_listen_addr)
     svcuser=$(service_user)
@@ -467,8 +494,8 @@ EOF
     fi
 
     install -m 600 -o root -g root /dev/null "$META_FILE"
-    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
-        "$host" "$port" "$uuid" "$sni" "$pubkey" "$sid" "$remark" > "$META_FILE"
+    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPRIVATE_KEY=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
+        "$host" "$port" "$uuid" "$sni" "$privkey" "$pubkey" "$sid" "$remark" > "$META_FILE"
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     systemctl restart "$SERVICE"
