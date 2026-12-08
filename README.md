@@ -57,7 +57,7 @@ The configuration contains your credentials. Redact it before sharing the output
   - a domain that resolves to this server (**do not enable the Cloudflare CDN**)
   - `80/tcp` free and reachable from the internet (ACME HTTP-01 challenge)
   - firewall allows the **UDP** port you pick (default `8443/udp`), since Hysteria 2 speaks QUIC over UDP
-- **For VLESS REALITY (`singbox.sh`):**
+- **For VLESS REALITY (`vless.sh` / `singbox.sh`):**
   - no domain or certificate required
   - firewall allows the **TCP** port you pick (default `443/tcp`)
 
@@ -76,7 +76,10 @@ Each direction is negotiated independently: if the client only sets download ban
 
 ## Notes
 
-`index.html` is a copy of the masquerade page generated at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
+- **Client-side QUIC blocking (`443/udp`):**
+  - When using **Hysteria 2**, you can **disable** QUIC blocking on the client/router (e.g. SingGate / MimoGate), since Hysteria 2 forwards UDP natively.
+  - When using **VLESS + REALITY + XTLS-Vision**, **enable** QUIC blocking (`reject 443/udp`) so browsers and YouTube fall back to TCP HTTPS and benefit from XTLS-Vision instead of tunneling QUIC/UDP over TCP.
+- `index.html` is a copy of the masquerade page generated at install time, kept here for previewing and customizing; a real install regenerates it using the domain you enter.
 
 ## License
 
