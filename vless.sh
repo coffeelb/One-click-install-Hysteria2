@@ -337,6 +337,7 @@ ${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
     reality-opts:
       public-key: $pubkey
       short-id: "$sid"
+      support-x25519mlkem768: true
 EOF
 }
 
@@ -357,8 +358,8 @@ do_install() {
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
     port=$((10#$port))
 
-    read -rp "REALITY target SNI (TLS 1.3 + H2 site, default www.microsoft.com): " sni || return 0
-    sni=$(normalize_domain "${sni:-www.microsoft.com}")
+    read -rp "REALITY target SNI (TLS 1.3 + H2 site, default www.nvidia.com): " sni || return 0
+    sni=$(normalize_domain "${sni:-www.nvidia.com}")
     valid_domain "$sni" || { err "Invalid SNI domain: $sni"; return 1; }
 
     detected_ip=$(detect_public_ip || true)
