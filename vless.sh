@@ -401,6 +401,7 @@ do_install() {
     cat > "$CONFIG_FILE" <<EOF
 {
   "log": {
+    "access": "none",
     "loglevel": "warning"
   },
   "inbounds": [
