@@ -240,6 +240,8 @@ do_tune_tcp_bbr() {
     lines+="net.core.wmem_max = $wmem"$'\n'
     lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
     lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
+    lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'
+    lines+="net.ipv4.tcp_mtu_probing = 1"$'\n'
 
     mkdir -p "$(dirname "$SYSCTL_FILE")"
     printf '%s' "$lines" > "$SYSCTL_FILE"
