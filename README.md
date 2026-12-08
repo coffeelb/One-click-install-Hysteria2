@@ -1,32 +1,32 @@
 # One-click install Hysteria2
 
-Hardened Bash one-click installers for **Hysteria 2** (default, official `apernet/hysteria` core) and **VLESS (REALITY + XTLS-Vision)** (via `sing-box`).
+Hardened Bash one-click installers for **Hysteria 2** (official `apernet/hysteria` core), **VLESS REALITY + XTLS-Vision** (official `XTLS/Xray-core`), and unified **`sing-box`**.
 
 ## Scripts
 
 | Script | Core | Purpose |
 | :--- | :--- | :--- |
-| **`hysteria2.sh` (Default / Recommended)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free, optional ZeroSSL fallback), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignoreClientBandwidth` toggle (forces bidirectional BBR), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
+| **`hysteria2.sh` (Recommended for Hysteria 2)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free, optional ZeroSSL fallback), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignoreClientBandwidth` toggle (forces bidirectional BBR), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
+| **`vless.sh` (Recommended for VLESS REALITY)** | Official `XTLS/Xray-core` (`XTLS/Xray-install`) | Native **VLESS + TCP + REALITY + XTLS-Vision** on `443/tcp` (no domain or certificate needed, `--without-geodata`), pre-flight `xray run -test` validation, live status menu, optional kernel TCP BBR + 16 MB buffer tuning, and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
 | **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or Hysteria 2, with kernel TCP BBR + `fq` and ≥16 MB TCP/UDP buffer tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
 
-> **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP, most stable on lossy links) and **`singbox.sh`** for VLESS REALITY on `443/tcp`. Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
+> **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP) and **`vless.sh`** for VLESS REALITY on `443/tcp` (official `XTLS/Xray-core`). Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
 
 ## Usage
 
-### Hysteria 2 (Default: `hysteria2.sh`)
+### Hysteria 2 (`hysteria2.sh`)
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hysteria2.sh)
 ```
 
-Or download and run it:
+### VLESS REALITY (`vless.sh`, official Xray-core)
 
 ```bash
-curl -LO https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/hysteria2.sh
-sudo bash hysteria2.sh
+bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/vless.sh)
 ```
 
-### VLESS REALITY / sing-box (`singbox.sh`)
+### Unified sing-box (`singbox.sh`)
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/coffeelb/One-click-install-Hysteria2/main/singbox.sh)
@@ -36,7 +36,7 @@ systemd is required, so OpenWrt / Alpine / NixOS are not supported. Run with `ba
 
 ## Recover connection details
 
-- With **`hysteria2.sh`**: run the script and choose option **`2` (`Show connection info & client snippets`)** to print parameters, share URI, SingGate JSON, and MimoGate YAML at any time.
+- With **`hysteria2.sh`** or **`vless.sh`**: run the script and choose option **`2` (`Show connection info & client snippets`)** to print parameters, share URI, SingGate JSON, and MimoGate YAML at any time (or option **`3`** to view the raw server config).
 - With **`singbox.sh`**: run the script and choose option **`5` (`Show connection info & share URIs`)**.
 - Or inspect the raw server config manually:
 

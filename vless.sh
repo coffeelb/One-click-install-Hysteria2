@@ -1,0 +1,610 @@
+#!/bin/bash
+#
+# VLESS REALITY + XTLS-Vision one-click installer (official XTLS/Xray-core, hardened)
+
+# Bash-specific features such as [[ ]] and ${var,,} cause errors in sh or dash.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "Run this script with Bash: bash vless.sh" >&2
+    exit 1
+fi
+
+set -uo pipefail
+
+CONFIG_DIR=/usr/local/etc/xray
+CONFIG_FILE=$CONFIG_DIR/config.json
+META_FILE=$CONFIG_DIR/meta.env
+
+SERVICE=xray.service
+SYSCTL_FILE=/etc/sysctl.d/99-xray-net.conf
+INSTALLER_URL=https://github.com/XTLS/Xray-install/raw/main/install-release.sh
+
+GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; CYAN=$'\033[36m'; NC=$'\033[0m'
+info()    { printf '%s[+]%s %s\n' "$GREEN" "$NC" "$*"; }
+warn()    { printf '%s[!]%s %s\n' "$YELLOW" "$NC" "$*"; }
+err()     { printf '%s[x]%s %s\n' "$RED" "$NC" "$*" >&2; }
+die()     { err "$*"; exit 1; }
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+confirm() {
+    local ans
+    read -rp "$1 [y/N]: " ans || return 1
+    [[ $ans =~ ^[Yy]$ ]]
+}
+
+trim_ws() {
+    local s=$1
+    s=${s#"${s%%[![:space:]]*}"}
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+valid_port()   { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; }
+valid_ipv4()   {
+    local IFS=. a b c d
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    read -r a b c d <<< "$1"
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
+}
+valid_ipv6()   {
+    [[ $1 == *:* && $1 =~ ^[0-9a-fA-F:]+$ && $1 =~ [0-9a-fA-F] && $1 != *:::* ]] || return 1
+    local rest=${1#*::}
+    [ "$rest" = "$1" ] || [[ $rest != *::* ]]
+}
+valid_host()   { valid_ipv4 "$1" || valid_ipv6 "$1" || valid_domain "$1"; }
+
+normalize_domain() {
+    local d
+    d=$(trim_ws "$1"); d=${d,,}
+    d=${d#http://}; d=${d#https://}; d=${d%%/*}; d=${d%%:*}; d=${d%.}
+    printf '%s' "$d"
+}
+
+normalize_host() {
+    local h
+    h=$(trim_ws "$1")
+    h=${h#http://}; h=${h#https://}; h=${h#\[}; h=${h%%\]*}; h=${h%%/*}
+    valid_ipv6 "$h" && { printf '%s' "$h"; return 0; }
+    h=${h%%:*}; h=${h%.}
+    printf '%s' "${h,,}"
+}
+
+format_uri_host() { [[ $1 == *:* ]] && printf '[%s]' "$1" || printf '%s' "$1"; }
+
+# Escape a string as a double-quoted literal valid in both JSON and YAML.
+quote_str() {
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}; s=${s//$'\n'/\\n}
+    printf '"%s"' "$s"
+}
+
+url_encode() {
+    local LC_ALL=C s=$1 i c out=""
+    for (( i = 0; i < ${#s}; i++ )); do
+        c=${s:i:1}
+        case $c in
+            [A-Za-z0-9._~-]) out+=$c ;;
+            *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Read a KEY=VALUE entry from a metadata file without executing it.
+meta_get() {
+    [ -r "$1" ] || return 1
+    awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); f=1; exit } END { exit !f }' "$1"
+}
+
+gen_short_id() {
+    if has_cmd openssl; then
+        openssl rand -hex 8
+    else
+        (tr -dc '0-9a-f' </dev/urandom 2>/dev/null || true) | head -c 16
+        printf '\n'
+    fi
+}
+
+# Parse xray x25519 output across old ("Private key"/"Public key") and v25+/v26+ ("PrivateKey"/"Password (PublicKey)") formats.
+parse_x25519() {
+    awk '
+        {
+            sub(/\r$/, "")
+            if ($0 ~ /^[[:space:]]*(PrivateKey|Private key):[[:space:]]*/) {
+                sub(/^[[:space:]]*(PrivateKey|Private key):[[:space:]]*/, "")
+                priv = $1
+            } else if ($0 ~ /^[[:space:]]*(Password \(PublicKey\)|Password|PublicKey|Public key):[[:space:]]*/) {
+                sub(/^[[:space:]]*(Password \(PublicKey\)|Password|PublicKey|Public key):[[:space:]]*/, "")
+                pub = $1
+            }
+        }
+        END { if (priv != "" && pub != "") printf "%s %s\n", priv, pub; else exit 1 }
+    '
+}
+
+# Return 0 if proto/port is in use, 1 if free, or 2 if no tool is available.
+port_in_use() {
+    local flag pat="[:.]$2[[:space:]]"
+    case $1 in tcp) flag=t ;; udp) flag=u ;; *) return 2 ;; esac
+    if has_cmd ss; then
+        ss -H -"${flag}"ln 2>/dev/null | grep -qE "$pat" && return 0; return 1
+    elif has_cmd netstat; then
+        netstat -"${flag}"ln 2>/dev/null | grep -qE "$pat" && return 0; return 1
+    fi
+    return 2
+}
+
+warn_if_port_used() {
+    local proto=$1 port=$2 msg=$3 st
+    port_in_use "$proto" "$port"; st=$?
+    case $st in
+        0) warn "$msg"; confirm "Continue anyway?" || return 1 ;;
+        2) warn "Neither ss nor netstat is available. Skipping ${proto^^} port $port check." ;;
+    esac
+    return 0
+}
+
+detect_listen_addr() {
+    if [ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ] \
+        && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "0" ]; then
+        printf '::'
+    else
+        printf '0.0.0.0'
+    fi
+}
+
+detect_public_ip() {
+    local entry flag url ip
+    for entry in "4 https://api.ipify.org" "4 https://ifconfig.me/ip" "6 https://api64.ipify.org"; do
+        read -r flag url <<< "$entry"
+        ip=$(curl "-${flag}fsSL" --max-time 4 "$url" 2>/dev/null | tr -d '[:space:]')
+        if { [ "$flag" = 4 ] && valid_ipv4 "$ip"; } || { [ "$flag" = 6 ] && valid_ipv6 "$ip"; }; then
+            printf '%s' "$ip"; return 0
+        fi
+    done
+    return 1
+}
+
+firewall_hint() {
+    local desc=$1; shift
+    local ports=("$@") ufw_cmd="" fcmd="" p
+    warn "$desc"
+    for p in "${ports[@]}"; do
+        ufw_cmd+="${ufw_cmd:+ && }ufw allow $p"
+        fcmd+=" --add-port=$p"
+    done
+    if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        warn "ufw is active. Allow required ports: $ufw_cmd"
+    elif has_cmd firewall-cmd && systemctl is-active --quiet firewalld; then
+        warn "firewalld is active. Allow required ports:"
+        warn "  firewall-cmd --permanent${fcmd} && firewall-cmd --reload"
+    elif has_cmd iptables && iptables -S INPUT 2>/dev/null | grep -qE -- '-j (DROP|REJECT)'; then
+        warn "iptables has drop or reject rules. Allow: ${ports[*]}"
+    fi
+}
+
+service_user() {
+    local u
+    u=$(sed -n 's/^User=//p' "/etc/systemd/system/$SERVICE" 2>/dev/null | tail -n1)
+    printf '%s' "${u:-nobody}"
+}
+
+xray_version() {
+    has_cmd xray && xray version 2>/dev/null | awk 'NR==1 {print "v"$2; exit}'
+}
+
+run_official_installer() {
+    local tmpd rc
+    tmpd=$(mktemp -d) || { err "Could not create a temporary directory"; return 1; }
+    if ! curl -fsSL "$INSTALLER_URL" -o "$tmpd/install.sh"; then
+        rm -rf "$tmpd"
+        err "Could not download the official Xray-install script from $INSTALLER_URL."
+        return 1
+    fi
+    (cd "$tmpd" && bash "$tmpd/install.sh" "$@"); rc=$?
+    rm -rf "$tmpd"
+    return $rc
+}
+
+fmt_bytes() {
+    local b=${1:-0}
+    if (( 10#$b >= 1048576 )); then
+        printf '%d MB' $(( 10#$b / 1048576 ))
+    elif (( 10#$b >= 1024 )); then
+        printf '%d KB' $(( 10#$b / 1024 ))
+    else
+        printf '%s B' "$b"
+    fi
+}
+
+# Menu option: enable kernel TCP BBR + fq and raise TCP/UDP buffers to >=16 MB.
+do_tune_tcp_bbr() {
+    local target=16777216 rmem wmem tr_max tw_max lines=""
+    has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
+
+    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        lines+="net.core.default_qdisc = fq"$'\n'"net.ipv4.tcp_congestion_control = bbr"$'\n'
+    else
+        warn "Kernel TCP BBR is unavailable on this kernel; applying 16 MB TCP/UDP buffers only."
+    fi
+
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    tr_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || echo 0)
+    tw_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)
+    (( 10#${rmem:-0} < target ))   && rmem=$target
+    (( 10#${wmem:-0} < target ))   && wmem=$target
+    (( 10#${tr_max:-0} < target )) && tr_max=$target
+    (( 10#${tw_max:-0} < target )) && tw_max=$target
+
+    lines+="net.core.rmem_max = $rmem"$'\n'
+    lines+="net.core.wmem_max = $wmem"$'\n'
+    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
+    lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
+
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    printf '%s' "$lines" > "$SYSCTL_FILE"
+    chmod 644 "$SYSCTL_FILE"
+    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        info "Applied kernel TCP BBR/fq + 16 MB TCP/UDP buffer tuning ($SYSCTL_FILE)."
+        if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+            systemctl restart "$SERVICE" && info "Restarted $SERVICE so new socket buffers take effect."
+        fi
+    else
+        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+        return 1
+    fi
+}
+
+do_remove_tuning() {
+    if [ ! -f "$SYSCTL_FILE" ]; then
+        warn "No custom Xray sysctl tuning file is installed ($SYSCTL_FILE)."
+        return 0
+    fi
+    rm -f "$SYSCTL_FILE"
+    has_cmd sysctl && sysctl --system >/dev/null 2>&1 || true
+    info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
+}
+
+print_vless_info() {
+    if [ ! -s "$META_FILE" ]; then
+        if [ -s "$CONFIG_FILE" ]; then
+            warn "Xray config exists ($CONFIG_FILE) but metadata ($META_FILE) is missing."
+            warn "Inspect $CONFIG_FILE manually, or run option 1 to reconfigure."
+        else
+            warn "VLESS REALITY is not configured."
+        fi
+        return 1
+    fi
+
+    local host port uuid sni pubkey sid remark yaml_host
+    host=$(meta_get "$META_FILE" HOST);         port=$(meta_get "$META_FILE" PORT)
+    uuid=$(meta_get "$META_FILE" UUID);         sni=$(meta_get "$META_FILE" SNI)
+    pubkey=$(meta_get "$META_FILE" PUBLIC_KEY); sid=$(meta_get "$META_FILE" SHORT_ID)
+    remark=$(meta_get "$META_FILE" REMARK)
+    [[ $host == *:* ]] && yaml_host=$(quote_str "$host") || yaml_host=$host
+
+    cat <<EOF
+${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
+  Address        : $host
+  Port           : $port/tcp
+  UUID           : $uuid
+  Flow           : xtls-rprx-vision
+  Security       : reality
+  SNI / Target   : $sni (handshake $sni:443)
+  Fingerprint    : chrome
+  Public Key     : $pubkey
+  Short ID       : $sid
+  Config         : $CONFIG_FILE
+  Client URL     : vless://${uuid}@$(format_uri_host "$host"):${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "$sni")&fp=chrome&pbk=$(url_encode "$pubkey")&sid=${sid}&type=tcp#$(url_encode "$remark")
+
+  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
+{
+  "type": "vless",
+  "tag": "main-out",
+  "server": $(quote_str "$host"),
+  "server_port": $port,
+  "uuid": $(quote_str "$uuid"),
+  "flow": "xtls-rprx-vision",
+  "packet_encoding": "xudp",
+  "tls": {
+    "enabled": true,
+    "server_name": $(quote_str "$sni"),
+    "utls": {
+      "enabled": true,
+      "fingerprint": "chrome"
+    },
+    "reality": {
+      "enabled": true,
+      "public_key": $(quote_str "$pubkey"),
+      "short_id": $(quote_str "$sid")
+    }
+  }
+}
+
+  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
+  - name: main-out
+    type: vless
+    server: $yaml_host
+    port: $port
+    uuid: $uuid
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    packet-encoding: xudp
+    servername: $sni
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: $pubkey
+      short-id: "$sid"
+EOF
+}
+
+do_install() {
+    local port sni host detected_ip remark uuid kp privkey pubkey sid listen_addr svcuser bak=""
+
+    echo
+    info "VLESS REALITY + XTLS-Vision installation wizard (press Enter to accept defaults)"
+
+    if systemctl is-active --quiet sing-box.service 2>/dev/null && [ -s /etc/sing-box/20-vless.json ]; then
+        warn "sing-box.service currently has an active VLESS config (/etc/sing-box/20-vless.json)."
+        warn "Running both on the same TCP port will conflict."
+        confirm "Continue anyway?" || return 0
+    fi
+
+    read -rp "TCP port (default 443): " port || return 0
+    port=$(trim_ws "${port:-443}")
+    valid_port "$port" || { err "Invalid port: $port"; return 1; }
+    port=$((10#$port))
+
+    read -rp "REALITY target SNI (TLS 1.3 + H2 site, default www.microsoft.com): " sni || return 0
+    sni=$(normalize_domain "${sni:-www.microsoft.com}")
+    valid_domain "$sni" || { err "Invalid SNI domain: $sni"; return 1; }
+
+    detected_ip=$(detect_public_ip || true)
+    if [ -n "$detected_ip" ]; then
+        read -rp "Public server IP or domain for client configs (default $detected_ip): " host || return 0
+        host=$(normalize_host "${host:-$detected_ip}")
+    else
+        read -rp "Public server IP or domain for client configs: " host || return 0
+        host=$(normalize_host "$host")
+    fi
+    valid_host "$host" || { err "Invalid server address: $host"; return 1; }
+
+    read -rp "Node remark / label (default VLESS-$host): " remark || return 0
+    remark=$(trim_ws "${remark:-VLESS-$host}")
+
+    warn_if_port_used tcp "$port" "TCP port $port is in use (expected if reconfiguring Xray)." || return 0
+
+    if [ -s "$CONFIG_FILE" ]; then
+        bak="${CONFIG_FILE}.$(date +%Y%m%d-%H%M%S).bak"
+        cp -a "$CONFIG_FILE" "$bak" && info "Backed up previous configuration to $bak"
+    fi
+
+    info "Running the official Xray-core installer ($INSTALLER_URL) ..."
+    run_official_installer install --without-geodata || die "The official Xray-core installer failed."
+    has_cmd xray || die "xray binary not found after installation."
+
+    uuid=$(xray uuid) || die "Failed to generate UUID."
+    kp=$(xray x25519) || die "Failed to generate X25519 REALITY keypair."
+    read -r privkey pubkey <<< "$(printf '%s\n' "$kp" | parse_x25519)"
+    [ -n "${privkey:-}" ] && [ -n "${pubkey:-}" ] || die "Could not parse xray x25519 output."
+    sid=$(gen_short_id)
+
+    listen_addr=$(detect_listen_addr)
+    svcuser=$(service_user)
+    mkdir -p "$CONFIG_DIR"
+    chmod 755 "$CONFIG_DIR"
+
+    install -m 600 /dev/null "$CONFIG_FILE"
+    cat > "$CONFIG_FILE" <<EOF
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-reality-in",
+      "listen": $(quote_str "$listen_addr"),
+      "port": $port,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": $(quote_str "$uuid"),
+            "flow": "xtls-rprx-vision"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "dest": $(quote_str "${sni}:443"),
+          "xver": 0,
+          "serverNames": [
+            $(quote_str "$sni")
+          ],
+          "privateKey": $(quote_str "$privkey"),
+          "shortIds": [
+            $(quote_str "$sid")
+          ]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+
+    chown "$svcuser" "$CONFIG_FILE" 2>/dev/null \
+        || { chmod 644 "$CONFIG_FILE"; warn "Could not set owner of $CONFIG_FILE to $svcuser; permissions set to 644."; }
+
+    if ! xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1; then
+        err "Xray rejected the generated configuration:"
+        xray run -test -config "$CONFIG_FILE" || true
+        [ -n "$bak" ] && cp -a "$bak" "$CONFIG_FILE" && warn "Restored previous configuration from $bak"
+        return 1
+    fi
+
+    install -m 600 -o root -g root /dev/null "$META_FILE"
+    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
+        "$host" "$port" "$uuid" "$sni" "$pubkey" "$sid" "$remark" > "$META_FILE"
+
+    systemctl enable "$SERVICE" >/dev/null 2>&1
+    systemctl restart "$SERVICE"
+    sleep 1
+
+    echo
+    if systemctl is-active --quiet "$SERVICE"; then
+        info "VLESS REALITY installation complete. Service is active."
+        print_vless_info
+    else
+        err "Service failed to start. Recent logs:"
+        journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null || true
+    fi
+    firewall_hint "VLESS REALITY requires ${port}/tcp." "${port}/tcp"
+    echo
+}
+
+do_show_config() {
+    [ -s "$CONFIG_FILE" ] || { warn "VLESS REALITY is not configured yet ($CONFIG_FILE missing)."; return 1; }
+    printf '\n%s[%s]%s\n' "$CYAN" "$CONFIG_FILE" "$NC"
+    cat "$CONFIG_FILE"
+}
+
+do_service_action() {
+    local action=$1
+    systemctl cat "$SERVICE" >/dev/null 2>&1 || { warn "$SERVICE is not installed."; return 1; }
+    if [ "$action" != "stop" ] && [ ! -s "$CONFIG_FILE" ]; then
+        warn "VLESS REALITY is not configured yet. Run option 1 first."; return 1
+    fi
+    systemctl "$action" "$SERVICE" \
+        && info "Service action succeeded: systemctl $action $SERVICE" \
+        || { err "Service action failed: systemctl $action $SERVICE"; return 1; }
+}
+
+do_toggle_autostart() {
+    systemctl cat "$SERVICE" >/dev/null 2>&1 || { warn "$SERVICE is not installed."; return 1; }
+    if systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
+        systemctl disable "$SERVICE" && info "Disabled startup at boot for $SERVICE"
+    else
+        systemctl enable "$SERVICE" && info "Enabled startup at boot for $SERVICE"
+    fi
+}
+
+do_upgrade() {
+    info "Upgrading Xray-core via the official installer ($INSTALLER_URL) ..."
+    run_official_installer install --without-geodata || { err "Upgrade failed."; return 1; }
+    if [ -s "$CONFIG_FILE" ]; then
+        systemctl restart "$SERVICE" \
+            && info "Upgraded to Xray $(xray_version) and restarted $SERVICE." \
+            || { err "Upgraded, but restarting $SERVICE failed."; return 1; }
+    else
+        info "Upgraded to Xray $(xray_version)."
+    fi
+}
+
+do_uninstall() {
+    confirm "Uninstall Xray completely? This deletes the binary, $CONFIG_DIR, and custom sysctl tuning (if any)." \
+        || { warn "Uninstall canceled"; return 0; }
+
+    info "Running the official uninstaller ..."
+    run_official_installer remove --purge || warn "The official uninstaller returned nonzero; continuing cleanup."
+
+    rm -rf "$CONFIG_DIR"
+    rm -f "$SYSCTL_FILE"
+    systemctl daemon-reload
+    info "Uninstall complete."
+}
+
+print_menu() {
+    local svc_state="not installed" cfg_state="not configured" ver p s cc tw rmem wmem
+    if has_cmd xray; then
+        ver=$(xray_version)
+        systemctl is-active --quiet "$SERVICE" 2>/dev/null \
+            && svc_state="${GREEN}active${NC} (${ver:-installed})" \
+            || svc_state="${YELLOW}inactive${NC} (${ver:-installed})"
+    fi
+    if [ -s "$CONFIG_FILE" ]; then
+        p=$(meta_get "$META_FILE" PORT 2>/dev/null || sed -n 's/.*"port":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CONFIG_FILE" | head -n1)
+        s=$(meta_get "$META_FILE" SNI 2>/dev/null || true)
+        cfg_state="${GREEN}configured :${p:-?}/tcp${s:+ ($s)}${NC}"
+    fi
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    tw=$(fmt_bytes "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)")
+    rmem=$(fmt_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")
+    wmem=$(fmt_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")
+
+    cat <<EOF
+VLESS REALITY One-Click Installer (Official Xray-core, Hardened)
+================================================================
+Service : $svc_state
+Config  : $cfg_state
+Network : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem]
+
+--- Configuration ---
+1. Install / Reconfigure VLESS REALITY
+2. Show connection info & client snippets
+3. Show server config ($CONFIG_FILE)
+
+--- Service ---
+4. Start Xray
+5. Stop Xray
+6. Restart Xray
+7. Toggle startup at boot
+8. Upgrade Xray-core
+9. Uninstall Xray completely
+
+--- System Tuning (Optional) ---
+10. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+11. Remove custom sysctl tuning
+0. Exit
+EOF
+}
+
+main() {
+    [ "$(id -u)" -eq 0 ] || die "Run as root: sudo bash vless.sh"
+    has_cmd curl      || die "curl is required. Install it first (e.g. apt -y install curl)."
+    has_cmd systemctl || die "This script requires systemd. OpenWrt, Alpine, and NixOS are unsupported."
+    [ -t 0 ] || warn "The interactive menu requires terminal input. Use bash <(curl ...) instead of curl | bash."
+
+    local choice
+    while true; do
+        print_menu
+        read -rp "Select an option [0-11]: " choice || exit 0
+        case $choice in
+            1)  do_install ;;
+            2)  echo; print_vless_info ;;
+            3)  do_show_config ;;
+            4)  do_service_action start ;;
+            5)  do_service_action stop ;;
+            6)  do_service_action restart ;;
+            7)  do_toggle_autostart ;;
+            8)  do_upgrade ;;
+            9)  do_uninstall ;;
+            10) do_tune_tcp_bbr ;;
+            11) do_remove_tuning ;;
+            0)  echo "Exiting"; exit 0 ;;
+            *)  warn "Invalid option: $choice" ;;
+        esac
+        echo
+    done
+}
+
+main
