@@ -51,8 +51,9 @@ trim_ws() {
 valid_port()   { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; }
 valid_email()  { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
-valid_speed()  { [[ $1 =~ ^[0-9]+$ ]]; }
-valid_uuid()   { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+valid_speed()    { [[ $1 =~ ^[0-9]+$ ]]; }
+valid_uuid()     { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+valid_short_id() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
 valid_ipv4()   {
     local IFS=. a b c d
     [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
@@ -71,6 +72,15 @@ normalize_domain() {
     d=$(trim_ws "$1"); d=${d,,}
     d=${d#http://}; d=${d#https://}; d=${d%%/*}; d=${d%%:*}; d=${d%.}
     printf '%s' "$d"
+}
+
+normalize_host() {
+    local h
+    h=$(trim_ws "$1")
+    h=${h#http://}; h=${h#https://}; h=${h#\[}; h=${h%%\]*}; h=${h%%/*}
+    valid_ipv6 "$h" && { printf '%s' "$h"; return 0; }
+    h=${h%%:*}; h=${h%.}
+    printf '%s' "${h,,}"
 }
 
 json_quote() {
@@ -289,34 +299,65 @@ EOF
     chown root:root "$META_DIR"; chmod 700 "$META_DIR"
 
     if [ ! -s "$BASE_CONFIG" ]; then
-        cat > "$BASE_CONFIG" <<'EOF'
-{
-  "log": { "level": "info", "timestamp": true },
-  "outbounds": [{ "type": "direct", "tag": "direct" }]
-}
-EOF
+        write_base_config auto
     fi
     chown "root:$SVC_USER" "$BASE_CONFIG"; chmod 640 "$BASE_CONFIG"
-    tune_network
 }
 
-# Enable kernel TCP BBR + fq (for VLESS) and raise TCP/UDP socket buffer limits
-# to at least 16 MB (for QUIC/Hysteria 2 and high-BDP TCP), persisted across reboots.
-tune_network() {
+fmt_bytes() {
+    local b=${1:-0}
+    if (( 10#$b >= 1048576 )); then
+        printf '%d MB' $(( 10#$b / 1048576 ))
+    elif (( 10#$b >= 1024 )); then
+        printf '%d KB' $(( 10#$b / 1024 ))
+    else
+        printf '%s B' "$b"
+    fi
+}
+
+apply_sysctl_file() {
+    local content=$1 desc=$2
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    printf '%s' "$content" > "$SYSCTL_FILE"
+    chmod 644 "$SYSCTL_FILE"
+    rm -f /etc/sysctl.d/99-singbox-quic.conf
+    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        info "Applied $desc ($SYSCTL_FILE)."
+        if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+            systemctl restart "$SERVICE" && info "Restarted $SERVICE so new socket buffers take effect."
+        fi
+    else
+        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+        return 1
+    fi
+}
+
+# Menu option: raise UDP/socket rmem_max & wmem_max to >=16 MB (QUIC / Hysteria 2).
+do_tune_udp() {
+    local target=16777216 rmem wmem
+    rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    (( 10#${rmem:-0} < target )) && rmem=$target
+    (( 10#${wmem:-0} < target )) && wmem=$target
+    apply_sysctl_file "net.core.rmem_max = ${rmem}"$'\n'"net.core.wmem_max = ${wmem}"$'\n' \
+        "16 MB UDP buffer tuning"
+}
+
+# Menu option: enable kernel TCP BBR + fq and raise TCP/UDP buffers to >=16 MB.
+do_tune_tcp_bbr() {
     local target=16777216 rmem wmem tr_max tw_max lines=""
     has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
 
     if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
         lines+="net.core.default_qdisc = fq"$'\n'"net.ipv4.tcp_congestion_control = bbr"$'\n'
     else
-        warn "Kernel TCP BBR is unavailable; VLESS TCP performance on high-latency links may be reduced."
+        warn "Kernel TCP BBR is unavailable on this kernel; applying 16 MB TCP/UDP buffers only."
     fi
 
     rmem=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
     wmem=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
     tr_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || echo 0)
     tw_max=$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)
-
     (( 10#${rmem:-0} < target ))   && rmem=$target
     (( 10#${wmem:-0} < target ))   && wmem=$target
     (( 10#${tr_max:-0} < target )) && tr_max=$target
@@ -329,15 +370,153 @@ tune_network() {
     lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'
     lines+="net.ipv4.tcp_mtu_probing = 1"$'\n'
 
-    mkdir -p "$(dirname "$SYSCTL_FILE")"
-    printf '%s' "$lines" > "$SYSCTL_FILE"
-    chmod 644 "$SYSCTL_FILE"
-    rm -f /etc/sysctl.d/99-singbox-quic.conf
-    if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-        info "Applied network tuning ($SYSCTL_FILE): TCP BBR/fq and >=16 MB TCP/UDP buffers."
-    else
-        warn "Could not apply $SYSCTL_FILE (read-only /proc/sys or container environment)."
+    apply_sysctl_file "$lines" "kernel TCP BBR/fq + 16 MB TCP/UDP buffer tuning"
+}
+
+do_remove_tuning() {
+    if [ ! -f "$SYSCTL_FILE" ] && [ ! -f /etc/sysctl.d/99-singbox-quic.conf ]; then
+        warn "No custom sing-box sysctl tuning file is installed ($SYSCTL_FILE)."
+        return 0
     fi
+    rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-singbox-quic.conf
+    has_cmd sysctl && sysctl --system >/dev/null 2>&1 || true
+    info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
+}
+
+# Report active outbound IP mode from BASE_CONFIG (auto|46|4|64|6|custom).
+detect_outbound_mode() {
+    local cfg=${1:-$BASE_CONFIG}
+    [ -r "$cfg" ] || { printf 'auto'; return 0; }
+    if grep -qE '"strategy":[[:space:]]*"prefer_ipv4"' "$cfg"; then
+        printf '46'
+    elif grep -qE '"strategy":[[:space:]]*"ipv4_only"' "$cfg"; then
+        printf '4'
+    elif grep -qE '"strategy":[[:space:]]*"prefer_ipv6"' "$cfg"; then
+        printf '64'
+    elif grep -qE '"strategy":[[:space:]]*"ipv6_only"' "$cfg"; then
+        printf '6'
+    elif grep -qE '"route"|"dns"' "$cfg"; then
+        printf 'custom'
+    else
+        printf 'auto'
+    fi
+}
+
+write_base_config() {
+    local mode=${1:-auto} cfg=${2:-$BASE_CONFIG} strategy="" tmp
+    case $mode in
+        46) strategy="prefer_ipv4" ;;
+        4)  strategy="ipv4_only" ;;
+        64) strategy="prefer_ipv6" ;;
+        6)  strategy="ipv6_only" ;;
+        auto) strategy="" ;;
+        *) return 1 ;;
+    esac
+    mkdir -p "$(dirname "$cfg")"
+    tmp=$(mktemp "${cfg}.XXXXXX") || return 1
+    if [ -n "$strategy" ]; then
+        cat > "$tmp" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "dns": {
+    "servers": [{ "type": "local", "tag": "local" }]
+  },
+  "route": {
+    "rules": [{ "action": "resolve", "strategy": "$strategy" }],
+    "default_domain_resolver": "local"
+  },
+  "outbounds": [{ "type": "direct", "tag": "direct" }]
+}
+EOF
+    else
+        cat > "$tmp" <<'EOF'
+{
+  "log": { "level": "warn", "timestamp": true },
+  "outbounds": [{ "type": "direct", "tag": "direct" }]
+}
+EOF
+    fi
+    chown "root:$SVC_USER" "$tmp" 2>/dev/null || true
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$cfg"
+}
+
+# Report whether Hysteria 2 ignore_client_bandwidth is enabled (on|off).
+detect_ignore_bw() {
+    [ -r "${1:-$HY2_CONFIG}" ] && grep -qE '"ignore_client_bandwidth":[[:space:]]*true' "${1:-$HY2_CONFIG}" \
+        && printf 'on' || printf 'off'
+}
+
+write_ignore_bw() {
+    local target=$1 cfg=${2:-$HY2_CONFIG} tmp
+    tmp=$(mktemp "${cfg}.XXXXXX") || return 1
+    awk -v tgt="$target" '
+        /"ignore_client_bandwidth"[[:space:]]*:/ { next }
+        {
+            print
+            if (tgt == "on" && !done && $0 ~ /"type":[[:space:]]*"hysteria2"/) {
+                print "      \"ignore_client_bandwidth\": true,"
+                done = 1
+            }
+        }
+    ' "$cfg" > "$tmp" || { rm -f "$tmp"; return 1; }
+    chown "root:$SVC_USER" "$tmp" 2>/dev/null || true
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$cfg"
+}
+
+apply_config_change() {
+    local target=$1 msg=$2; shift 2
+    local bak
+    bak=$(mktemp "${target}.bak.XXXXXX") && cp -a "$target" "$bak" || { rm -f "${bak:-}"; err "Backup failed."; return 1; }
+    if ! "$@" || ! sing-box check -C "$CONFIG_DIR" >/dev/null 2>&1; then
+        err "Configuration update or sing-box check failed; restoring previous $target."
+        sing-box check -C "$CONFIG_DIR" 2>&1 || true
+        mv -f "$bak" "$target"
+        chown "root:$SVC_USER" "$target" 2>/dev/null || true
+        chmod 640 "$target"
+        return 1
+    fi
+    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+        if systemctl restart "$SERVICE" && sleep 1 && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+            info "$msg (restarted $SERVICE)."
+        else
+            mv -f "$bak" "$target"
+            chown "root:$SVC_USER" "$target" 2>/dev/null || true
+            chmod 640 "$target"
+            systemctl restart "$SERVICE" 2>/dev/null || true
+            err "Restart failed; restored previous $target."; return 1
+        fi
+    else
+        info "$msg."
+    fi
+    rm -f "$bak"
+}
+
+do_outbound_mode() {
+    has_cmd sing-box || { warn "sing-box is not installed yet. Install Hysteria 2 or VLESS first."; return 1; }
+    [ -s "$BASE_CONFIG" ] || { warn "Base config ($BASE_CONFIG) is missing. Install a protocol first."; return 1; }
+    local cur choice mode
+    cur=$(detect_outbound_mode "$BASE_CONFIG")
+    echo
+    info "Current outbound IP mode: $cur"
+    printf '  1. auto (default)  2. 46 (IPv4-first)  3. 4 (IPv4-only)  4. 64 (IPv6-first)  5. 6 (IPv6-only)  0. Cancel\n'
+    read -rp "Select outbound IP mode [0-5]: " choice || return 0
+    case $choice in
+        1) mode=auto ;; 2) mode=46 ;; 3) mode=4 ;; 4) mode=64 ;; 5) mode=6 ;;
+        0|"") return 0 ;; *) warn "Invalid option: $choice"; return 1 ;;
+    esac
+    [ "$cur" = "$mode" ] && { info "Outbound IP mode is already $mode."; return 0; }
+    [ "$cur" = "custom" ] && { warn "Custom route/dns rules detected in $BASE_CONFIG."; confirm "Overwrite it?" || return 0; }
+    apply_config_change "$BASE_CONFIG" "Outbound IP mode set to $mode" write_base_config "$mode" "$BASE_CONFIG"
+}
+
+do_toggle_ignore_bw() {
+    [ -s "$HY2_CONFIG" ] || { warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1; }
+    local cur next
+    cur=$(detect_ignore_bw "$HY2_CONFIG")
+    [ "$cur" = "on" ] && next=off || next=on
+    apply_config_change "$HY2_CONFIG" "Hysteria 2 ignore_client_bandwidth set to $next" write_ignore_bw "$next" "$HY2_CONFIG"
 }
 
 validate_or_rollback() {
@@ -417,6 +596,8 @@ ${CYAN}[Hysteria 2]${NC}
   Config         : $HY2_CONFIG
   Masquerade page: $MASQ_DIR/index.html
   Bandwidth      : $bw_line
+  Outbound IP    : $(detect_outbound_mode "$BASE_CONFIG")
+  Force BBR      : $(detect_ignore_bw "$HY2_CONFIG")
   Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}#$(url_encode "$domain")
 
   ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
@@ -445,9 +626,10 @@ EOF
 
 print_vless_info() {
     [ -s "$VLESS_META" ] || { warn "VLESS REALITY is not configured."; return 1; }
-    local host port uuid sni pubkey sid remark yaml_host
+    local host port uuid sni privkey pubkey sid remark yaml_host
     host=$(meta_get "$VLESS_META" HOST);       port=$(meta_get "$VLESS_META" PORT)
     uuid=$(meta_get "$VLESS_META" UUID);       sni=$(meta_get "$VLESS_META" SNI)
+    privkey=$(meta_get "$VLESS_META" PRIVATE_KEY 2>/dev/null || sed -n 's/.*"private_key":[[:space:]]*"\([^"]*\)".*/\1/p' "$VLESS_CONFIG" 2>/dev/null | head -n1)
     pubkey=$(meta_get "$VLESS_META" PUBLIC_KEY); sid=$(meta_get "$VLESS_META" SHORT_ID)
     remark=$(meta_get "$VLESS_META" REMARK)
     [[ $host == *:* ]] && yaml_host=$(json_quote "$host") || yaml_host=$host
@@ -461,9 +643,11 @@ ${CYAN}[VLESS REALITY + XTLS-Vision]${NC}
   Security       : reality
   SNI / Target   : $sni (handshake $sni:443)
   Fingerprint    : chrome
+  Private Key    : ${privkey:-<inspect $VLESS_CONFIG>}
   Public Key     : $pubkey
   Short ID       : $sid
   Config         : $VLESS_CONFIG
+  Outbound IP    : $(detect_outbound_mode "$BASE_CONFIG")
   Client URL     : vless://${uuid}@$(format_uri_host "$host"):${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "$sni")&fp=chrome&pbk=$(url_encode "$pubkey")&sid=${sid}&type=tcp#$(url_encode "$remark")
 
   ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
@@ -506,11 +690,26 @@ ${CYAN}[VLESS REALITY + XTLS-Vision]${NC}
     reality-opts:
       public-key: $pubkey
       short-id: "$sid"
+      support-x25519mlkem768: true
 EOF
 }
 
+wait_acme_cert() {
+    local domain=$1 i
+    systemctl restart "$SERVICE"
+    for i in $(seq 1 30); do
+        if systemctl is-active --quiet "$SERVICE" \
+            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
+            return 0
+        fi
+        systemctl is-failed --quiet "$SERVICE" && return 1
+        sleep 2
+    done
+    return 1
+}
+
 do_install_hy2() {
-    local port domain email password bw_up bw_down listen_addr bak="" i ok=0 bw_json=""
+    local port domain email password bw_up bw_down listen_addr bak="" ok=0 bw_json="" prev_ignore_bw=off ignore_json=""
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -555,11 +754,13 @@ do_install_hy2() {
     ensure_singbox_ready
     listen_addr=$(detect_listen_addr)
     if [ -s "$HY2_CONFIG" ]; then
+        prev_ignore_bw=$(detect_ignore_bw "$HY2_CONFIG")
         bak="${HY2_CONFIG}.$(date +%Y%m%d-%H%M%S).bak"
         cp -a "$HY2_CONFIG" "$bak" && info "Backed up previous Hysteria 2 config to $bak"
     fi
     write_masq_page "$domain"
 
+    [ "$prev_ignore_bw" = "on" ] && ignore_json=$'\n'"      \"ignore_client_bandwidth\": true,"
     [ "$bw_up" != "0" ]   && bw_json+=$'\n'"      \"up_mbps\": $bw_up,"
     [ "$bw_down" != "0" ] && bw_json+=$'\n'"      \"down_mbps\": $bw_down,"
 
@@ -568,7 +769,7 @@ do_install_hy2() {
 {
   "inbounds": [
     {
-      "type": "hysteria2",
+      "type": "hysteria2",${ignore_json}
       "tag": "hy2-in",
       "listen": $(json_quote "$listen_addr"),
       "listen_port": $port,${bw_json}
@@ -589,6 +790,7 @@ do_install_hy2() {
 }
 EOF
     validate_or_rollback "$HY2_CONFIG" "$bak" || return 1
+    [ "$prev_ignore_bw" = "on" ] && info "Preserved ignore_client_bandwidth: true."
 
     local server_ip
     server_ip=$(detect_public_ip || true)
@@ -598,25 +800,35 @@ EOF
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
-    systemctl restart "$SERVICE"
-
-    for i in $(seq 1 30); do
-        if systemctl is-active --quiet "$SERVICE" \
-            && [ -n "$(find "$ACME_DIR" -name "${domain}.crt" -size +0c 2>/dev/null | head -n1)" ]; then
-            ok=1; break
+    if wait_acme_cert "$domain"; then
+        ok=1
+    else
+        err "Failed to obtain an ACME certificate via Let's Encrypt. Recent logs:"
+        journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null || true
+        echo
+        if confirm "Retry ACME certificate issuance using ZeroSSL instead?"; then
+            sed -i '/"type":[[:space:]]*"acme",/a\          "provider": "zerossl",' "$HY2_CONFIG"
+            if sing-box check -C "$CONFIG_DIR" >/dev/null 2>&1; then
+                info "Switched ACME CA to ZeroSSL; waiting up to 60 seconds for certificate issuance ..."
+                if wait_acme_cert "$domain"; then
+                    ok=1
+                else
+                    err "ZeroSSL certificate issuance also failed. Recent logs:"
+                    journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null || true
+                    echo
+                fi
+            else
+                err "Failed to enable ZeroSSL provider in $HY2_CONFIG."
+                sing-box check -C "$CONFIG_DIR" 2>&1 || true
+            fi
         fi
-        systemctl is-failed --quiet "$SERVICE" && break
-        sleep 2
-    done
+    fi
 
     echo
     if [ "$ok" = 1 ]; then
         info "Hysteria 2 installation complete. Service is active and certificate issued."
         print_hy2_info
     else
-        err "Service failed to start or obtain an ACME certificate within 60 seconds. Recent logs:"
-        journalctl -u "$SERVICE" -n 30 --no-pager 2>/dev/null || true
-        echo
         warn "Check DNS, TCP port 80 reachability, Cloudflare CDN (must be off), and firewall rules."
         warn "Config saved to $HY2_CONFIG. After fixing, run: systemctl restart $SERVICE"
     fi
@@ -630,14 +842,20 @@ do_install_vless() {
     echo
     info "VLESS (REALITY + XTLS-Vision) installation wizard (press Enter to accept defaults)"
 
+    if systemctl is-active --quiet xray.service 2>/dev/null && [ -s /usr/local/etc/xray/config.json ]; then
+        warn "xray.service currently has an active config (/usr/local/etc/xray/config.json)."
+        warn "Running both on the same TCP port will conflict."
+        confirm "Continue anyway?" || return 0
+    fi
+
     read -rp "TCP port (default 443): " port || return 0
     port=$(trim_ws "${port:-443}")
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
     port=$((10#$port))
 
-    read -rp "REALITY target / SNI domain (default www.microsoft.com): " sni || return 0
-    sni=$(normalize_domain "${sni:-www.microsoft.com}")
-    valid_domain "$sni" || { err "Invalid target domain: $sni (e.g. www.microsoft.com)"; return 1; }
+    read -rp "REALITY target SNI (TLS 1.3 + H2 site, default www.nvidia.com): " sni || return 0
+    sni=$(normalize_domain "${sni:-www.nvidia.com}")
+    valid_domain "$sni" || { err "Invalid target domain: $sni (e.g. www.nvidia.com)"; return 1; }
 
     info "Checking TLS 1.3 and HTTP/2 support on ${sni}:443 ..."
     check_reality_target "$sni"; st=$?
@@ -648,24 +866,31 @@ do_install_vless() {
         2) warn "openssl is not installed; skipping TLS 1.3 + H2 probe." ;;
     esac
 
-    read -rp "UUID (leave blank to auto-generate): " uuid || return 0
-    uuid=$(trim_ws "$uuid")
-    [ -z "$uuid" ] || valid_uuid "$uuid" || { err "Invalid UUID: $uuid"; return 1; }
-
     detected_ip=$(detect_public_ip || true)
     if [ -n "$detected_ip" ]; then
-        read -rp "Server IP or domain for client URL (default $detected_ip): " host || return 0
-        host=${host:-$detected_ip}
+        read -rp "Public server IP or domain for client configs (default $detected_ip): " host || return 0
+        host=$(normalize_host "${host:-$detected_ip}")
     else
-        read -rp "Server IP or domain for client URL (auto-detect failed): " host || return 0
+        read -rp "Public server IP or domain for client configs: " host || return 0
+        host=$(normalize_host "$host")
     fi
-    host=$(trim_ws "$host"); host=${host#[}; host=${host%]}
-    valid_ipv4 "$host" || valid_ipv6 "$host" || host=$(normalize_domain "$host")
-    valid_host "$host" || { err "Invalid server IP or domain: $host"; return 1; }
+    valid_host "$host" || { err "Invalid server address: $host"; return 1; }
 
-    read -rp "Node remark / name (default VLESS-REALITY): " remark || return 0
-    remark=$(trim_ws "${remark:-VLESS-REALITY}")
-    remark=${remark:-VLESS-REALITY}
+    read -rp "Node remark / label (default VLESS-$host): " remark || return 0
+    remark=$(trim_ws "${remark:-VLESS-$host}")
+    remark=${remark:-VLESS-$host}
+
+    read -rp "UUID (leave blank to generate random): " uuid || return 0
+    uuid=$(trim_ws "$uuid"); uuid=${uuid,,}
+    if [ -n "$uuid" ]; then
+        valid_uuid "$uuid" || { err "Invalid UUID: $uuid (expected 8-4-4-4-12 hex)"; return 1; }
+    fi
+
+    read -rp "REALITY short ID (2-16 even-length hex chars, leave blank to generate random): " sid || return 0
+    sid=$(trim_ws "$sid"); sid=${sid,,}
+    if [ -n "$sid" ]; then
+        valid_short_id "$sid" || { err "Invalid short ID: $sid (use 2-16 even-length hex chars)"; return 1; }
+    fi
 
     warn_if_port_used tcp "$port" "TCP port $port is in use (expected if reconfiguring VLESS)." || return 0
 
@@ -683,7 +908,7 @@ do_install_vless() {
     pubkey=$(printf '%s\n' "$keypair" | awk -F':[[:space:]]*' '/^PublicKey:/ {print $2; exit}')
     [ -n "$privkey" ] && [ -n "$pubkey" ] || die "Could not parse 'sing-box generate reality-keypair' output."
 
-    sid=$(gen_short_id | tr -d '[:space:]')
+    [ -n "$sid" ] || sid=$(gen_short_id | tr -d '[:space:]')
     [ -n "$sid" ] || die "Failed to generate REALITY short_id."
 
     if [ -s "$VLESS_CONFIG" ]; then
@@ -719,8 +944,8 @@ EOF
     validate_or_rollback "$VLESS_CONFIG" "$bak" || return 1
 
     install -m 600 -o root -g root /dev/null "$VLESS_META"
-    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
-        "$host" "$port" "$uuid" "$sni" "$pubkey" "$sid" "$remark" > "$VLESS_META"
+    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPRIVATE_KEY=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
+        "$host" "$port" "$uuid" "$sni" "$privkey" "$pubkey" "$sid" "$remark" > "$VLESS_META"
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE ..."
@@ -773,6 +998,18 @@ do_show_info() {
     [ "$shown" -eq 0 ] && warn "No protocols are currently configured."
 }
 
+do_show_config() {
+    local f shown=0
+    for f in "$BASE_CONFIG" "$HY2_CONFIG" "$VLESS_CONFIG"; do
+        if [ -s "$f" ]; then
+            printf '\n%s[%s]%s\n' "$CYAN" "$f" "$NC"
+            cat "$f"
+            shown=1
+        fi
+    done
+    [ "$shown" -eq 1 ] || warn "No sing-box configuration files found under $CONFIG_DIR."
+}
+
 do_service_action() {
     local action=$1
     systemctl cat "$SERVICE" >/dev/null 2>&1 || { warn "$SERVICE is not installed."; return 1; }
@@ -811,7 +1048,7 @@ do_upgrade() {
 }
 
 do_uninstall_all() {
-    confirm "Uninstall sing-box completely? This deletes the package, $CONFIG_DIR, $STATE_DIR, and user $SVC_USER." \
+    confirm "Uninstall sing-box completely? This deletes the package, $CONFIG_DIR, $STATE_DIR, custom sysctl tuning (if any), and user $SVC_USER." \
         || { warn "Uninstall canceled"; return 0; }
 
     systemctl stop "$SERVICE" 2>/dev/null || true
@@ -839,7 +1076,7 @@ do_uninstall_all() {
 }
 
 print_menu() {
-    local svc_state="not installed" hy2_state="not configured" vless_state="not configured" ver p
+    local svc_state="not installed" hy2_state="not configured" vless_state="not configured" ver p d s fbbr ob cc tw rmem wmem
     if has_cmd sing-box; then
         ver=$(singbox_version)
         systemctl is-active --quiet "$SERVICE" 2>/dev/null \
@@ -848,33 +1085,51 @@ print_menu() {
     fi
     if [ -s "$HY2_CONFIG" ]; then
         p=$(meta_get "$HY2_META" PORT 2>/dev/null || echo "?")
-        hy2_state="${GREEN}configured :${p}/udp${NC}"
+        d=$(meta_get "$HY2_META" DOMAIN 2>/dev/null || true)
+        fbbr=$(detect_ignore_bw "$HY2_CONFIG")
+        hy2_state="${GREEN}configured :${p}/udp${d:+ ($d)}${NC} | ForceBBR [${fbbr}]"
     fi
     if [ -s "$VLESS_CONFIG" ]; then
         p=$(meta_get "$VLESS_META" PORT 2>/dev/null || echo "?")
-        vless_state="${GREEN}configured :${p}/tcp${NC}"
+        s=$(meta_get "$VLESS_META" SNI 2>/dev/null || true)
+        vless_state="${GREEN}configured :${p}/tcp${s:+ ($s)}${NC}"
     fi
+    ob=$(detect_outbound_mode "$BASE_CONFIG")
+    cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
+    tw=$(fmt_bytes "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)")
+    rmem=$(fmt_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")
+    wmem=$(fmt_bytes "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)")
 
     cat <<EOF
 sing-box Proxy Installer (Hysteria 2 + VLESS REALITY)
 =====================================================
 Service  : $svc_state
-Protocols: Hysteria 2 [$hy2_state] | VLESS REALITY [$vless_state]
+Hysteria2: $hy2_state
+VLESS    : $vless_state
+Network  : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem] | Outbound [$ob]
 
---- Protocols ---
+--- Protocols & Configuration ---
 1. Install / Reconfigure Hysteria 2
 2. Install / Reconfigure VLESS (REALITY + Vision)
 3. Remove Hysteria 2
 4. Remove VLESS
-5. Show connection info & share URIs
+5. Show connection info & client snippets
+6. Show server configs ($CONFIG_DIR/*.json)
+7. Set outbound IP preference (auto / 46 / 4 / 64 / 6)
+8. Toggle Hysteria 2 ignore_client_bandwidth (force bidirectional BBR)
 
 --- Service ---
-6. Start sing-box
-7. Stop sing-box
-8. Restart sing-box
-9. Toggle startup at boot
-10. Upgrade sing-box
-11. Uninstall sing-box completely
+9. Start sing-box
+10. Stop sing-box
+11. Restart sing-box
+12. Toggle startup at boot
+13. Upgrade sing-box
+14. Uninstall sing-box completely
+
+--- System Tuning (Optional) ---
+15. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
+16. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+17. Remove custom sysctl tuning
 0. Exit
 EOF
 }
@@ -888,19 +1143,25 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-11]: " choice || exit 0
+        read -rp "Select an option [0-17]: " choice || exit 0
         case $choice in
             1)  do_install_hy2 ;;
             2)  do_install_vless ;;
             3)  remove_protocol "Hysteria 2" "$HY2_CONFIG" "$HY2_META" "$MASQ_DIR" "$ACME_DIR" ;;
             4)  remove_protocol "VLESS REALITY" "$VLESS_CONFIG" "$VLESS_META" ;;
             5)  do_show_info ;;
-            6)  do_service_action start ;;
-            7)  do_service_action stop ;;
-            8)  do_service_action restart ;;
-            9)  do_toggle_autostart ;;
-            10) do_upgrade ;;
-            11) do_uninstall_all ;;
+            6)  do_show_config ;;
+            7)  do_outbound_mode ;;
+            8)  do_toggle_ignore_bw ;;
+            9)  do_service_action start ;;
+            10) do_service_action stop ;;
+            11) do_service_action restart ;;
+            12) do_toggle_autostart ;;
+            13) do_upgrade ;;
+            14) do_uninstall_all ;;
+            15) do_tune_udp ;;
+            16) do_tune_tcp_bbr ;;
+            17) do_remove_tuning ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac
