@@ -569,21 +569,24 @@ HTML
 
 print_hy2_info() {
     [ -s "$HY2_META" ] || { warn "Hysteria 2 is not configured."; return 1; }
-    local domain port password email bw_up bw_down server_ip yaml_server bw_line sb_bw="" mg_bw=""
+    local domain port password email bw_up bw_down server_ip bw_line hop hop_line="" hop_q=""
     domain=$(meta_get "$HY2_META" DOMAIN);     port=$(meta_get "$HY2_META" PORT)
     password=$(meta_get "$HY2_META" PASSWORD); email=$(meta_get "$HY2_META" EMAIL)
     bw_up=$(meta_get "$HY2_META" BW_UP);       bw_down=$(meta_get "$HY2_META" BW_DOWN)
+    hop=$(meta_get "$HY2_META" HOP 2>/dev/null || true)
     server_ip=$(meta_get "$HY2_META" SERVER_IP 2>/dev/null || true)
     [ -n "$server_ip" ] || server_ip=$(detect_public_ip || true)
     [ -n "$server_ip" ] || server_ip=$domain
-    [[ $server_ip == *:* ]] && yaml_server=$(json_quote "$server_ip") || yaml_server=$server_ip
 
     if [ "${bw_up:-0}" = "0" ] && [ "${bw_down:-0}" = "0" ]; then
         bw_line="Unlimited (no server cap; client controls BBR vs Brutal)"
     else
         bw_line="${bw_up:-0} Mbps server upload (client download) / ${bw_down:-0} Mbps server download (client upload)"
-        [ "${bw_down:-0}" != "0" ] && sb_bw+=$'\n'"  \"up_mbps\": $bw_down," && mg_bw+=$'\n'"    up: \"$bw_down Mbps\""
-        [ "${bw_up:-0}" != "0" ]   && sb_bw+=$'\n'"  \"down_mbps\": $bw_up," && mg_bw+=$'\n'"    down: \"$bw_up Mbps\""
+    fi
+
+    if [ -n "$hop" ]; then
+        hop_line="  Port hopping   : $hop/udp (server redirects to $port)"$'\n'
+        hop_q="&mport=$hop"
     fi
 
     cat <<EOF
@@ -591,48 +594,25 @@ ${CYAN}[Hysteria 2]${NC}
   Server IP      : $server_ip
   Domain / SNI   : $domain
   Port           : $port/udp
-  Password       : $password
+${hop_line}  Password       : $password
   ACME email     : $email
   Config         : $HY2_CONFIG
   Masquerade page: $MASQ_DIR/index.html
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$BASE_CONFIG")
   Force BBR      : $(detect_ignore_bw "$HY2_CONFIG")
-  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}#$(url_encode "$domain")
-
-  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
-{
-  "type": "hysteria2",
-  "tag": "main-out",
-  "server": $(json_quote "$server_ip"),
-  "server_port": $port,
-  "password": $(json_quote "$password"),${sb_bw}
-  "tls": {
-    "enabled": true,
-    "server_name": $(json_quote "$domain")
-  }
-}
-
-  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
-  - name: main-out
-    type: hysteria2
-    server: $yaml_server
-    port: $port
-    password: $(json_quote "$password")${mg_bw}
-    sni: $domain
-    skip-cert-verify: false
+  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
 EOF
 }
 
 print_vless_info() {
     [ -s "$VLESS_META" ] || { warn "VLESS REALITY is not configured."; return 1; }
-    local host port uuid sni privkey pubkey sid remark yaml_host
+    local host port uuid sni privkey pubkey sid remark
     host=$(meta_get "$VLESS_META" HOST);       port=$(meta_get "$VLESS_META" PORT)
     uuid=$(meta_get "$VLESS_META" UUID);       sni=$(meta_get "$VLESS_META" SNI)
     privkey=$(meta_get "$VLESS_META" PRIVATE_KEY 2>/dev/null || sed -n 's/.*"private_key":[[:space:]]*"\([^"]*\)".*/\1/p' "$VLESS_CONFIG" 2>/dev/null | head -n1)
     pubkey=$(meta_get "$VLESS_META" PUBLIC_KEY); sid=$(meta_get "$VLESS_META" SHORT_ID)
     remark=$(meta_get "$VLESS_META" REMARK)
-    [[ $host == *:* ]] && yaml_host=$(json_quote "$host") || yaml_host=$host
 
     cat <<EOF
 ${CYAN}[VLESS REALITY + XTLS-Vision]${NC}
@@ -649,48 +629,6 @@ ${CYAN}[VLESS REALITY + XTLS-Vision]${NC}
   Config         : $VLESS_CONFIG
   Outbound IP    : $(detect_outbound_mode "$BASE_CONFIG")
   Client URL     : vless://${uuid}@$(format_uri_host "$host"):${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "$sni")&fp=chrome&pbk=$(url_encode "$pubkey")&sid=${sid}&type=tcp#$(url_encode "$remark")
-
-  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
-{
-  "type": "vless",
-  "tag": "main-out",
-  "server": $(json_quote "$host"),
-  "server_port": $port,
-  "uuid": $(json_quote "$uuid"),
-  "flow": "xtls-rprx-vision",
-  "packet_encoding": "xudp",
-  "tls": {
-    "enabled": true,
-    "server_name": $(json_quote "$sni"),
-    "utls": {
-      "enabled": true,
-      "fingerprint": "chrome"
-    },
-    "reality": {
-      "enabled": true,
-      "public_key": $(json_quote "$pubkey"),
-      "short_id": $(json_quote "$sid")
-    }
-  }
-}
-
-  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
-  - name: main-out
-    type: vless
-    server: $yaml_host
-    port: $port
-    uuid: $uuid
-    network: tcp
-    tls: true
-    udp: true
-    flow: xtls-rprx-vision
-    packet-encoding: xudp
-    servername: $sni
-    client-fingerprint: chrome
-    reality-opts:
-      public-key: $pubkey
-      short-id: "$sid"
-      support-x25519mlkem768: true
 EOF
 }
 
@@ -708,8 +646,95 @@ wait_acme_cert() {
     return 1
 }
 
+# ---- Port hopping (UDP range redirected to the Hysteria 2 listen port) ----
+HOP_SERVICE=hy2-port-hop.service
+HOP_UNIT=/etc/systemd/system/$HOP_SERVICE
+
+valid_hop_range() {
+    local a b
+    [[ $1 =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+    a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
+    valid_port "$a" && valid_port "$b" && (( a < b ))
+}
+
+hop_remove() {
+    if [ -f "$HOP_UNIT" ]; then
+        systemctl disable --now "$HOP_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$HOP_UNIT"
+        systemctl daemon-reload
+    fi
+}
+
+# hop_apply RANGE(a-b) PORT: persist iptables REDIRECT rules via a systemd oneshot unit.
+hop_apply() {
+    local a=${1%-*} b=${1#*-} port=$2 rule
+    has_cmd iptables || { err "iptables not found. Install it first (e.g. apt -y install iptables)."; return 1; }
+    hop_remove
+    rule="-p udp --dport $a:$b -m comment --comment hy2-port-hop -j REDIRECT --to-ports $port"
+    cat > "$HOP_UNIT" <<EOF
+[Unit]
+Description=Hysteria 2 port hopping ($a-$b -> $port/udp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t nat -C PREROUTING $rule 2>/dev/null || iptables -t nat -A PREROUTING $rule'
+ExecStart=-/bin/sh -c 'ip6tables -t nat -C PREROUTING $rule 2>/dev/null || ip6tables -t nat -A PREROUTING $rule'
+ExecStop=-/bin/sh -c 'iptables -t nat -D PREROUTING $rule'
+ExecStop=-/bin/sh -c 'ip6tables -t nat -D PREROUTING $rule'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    if systemctl enable --now "$HOP_SERVICE" >/dev/null 2>&1; then
+        info "Port hopping enabled: UDP $a-$b -> $port"
+    else
+        err "Failed to enable $HOP_SERVICE. Check: journalctl -u $HOP_SERVICE"; return 1
+    fi
+}
+
+# Prompt for a hop range; result in $HOP_RANGE (empty = disabled). $1 = previous value.
+ask_hop_range() {
+    local prev=$1 in
+    while true; do
+        read -rp "UDP port hopping range, e.g. 20000-30000 (Enter = ${prev:-disabled}, 0 = disable): " in || return 1
+        in=$(trim_ws "$in")
+        [ -z "$in" ] && in=${prev:-0}
+        if [ "$in" = 0 ]; then HOP_RANGE=""; return 0; fi
+        valid_hop_range "$in" && { HOP_RANGE=$in; return 0; }
+        err "Invalid range: $in (format START-END, START < END, within 1-65535)"
+    done
+}
+
+# Update the HOP= entry of a metadata file.
+meta_set_hop() {
+    local f=$1 r=$2
+    sed -i '/^HOP=/d' "$f"
+    [ -n "$r" ] && printf 'HOP=%s\n' "$r" >> "$f"
+    return 0
+}
+
+do_port_hop() {
+    local meta=$1 port prev
+    [ -s "$meta" ] || { warn "Hysteria 2 is not configured yet. Install it first."; return 1; }
+    port=$(meta_get "$meta" PORT) || return 1
+    prev=$(meta_get "$meta" HOP 2>/dev/null || true)
+    ask_hop_range "$prev" || return 0
+    if [ -n "$HOP_RANGE" ]; then
+        hop_apply "$HOP_RANGE" "$port" || return 1
+        firewall_hint "Port hopping needs ${HOP_RANGE}/udp open." "${HOP_RANGE/-/:}/udp"
+    else
+        hop_remove; info "Port hopping disabled."
+    fi
+    meta_set_hop "$meta" "$HOP_RANGE"
+    echo; print_hy2_info
+}
+
 do_install_hy2() {
-    local port domain email password bw_up bw_down listen_addr bak="" ok=0 bw_json="" prev_ignore_bw=off ignore_json=""
+    local hop_prev port domain email password bw_up bw_down listen_addr bak="" ok=0 bw_json="" prev_ignore_bw=off ignore_json=""
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -723,6 +748,9 @@ do_install_hy2() {
     port=$(trim_ws "${port:-8443}")
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
     port=$((10#$port))
+
+    hop_prev=$(meta_get "$HY2_META" HOP 2>/dev/null || true)
+    ask_hop_range "$hop_prev" || return 0
 
     read -rp "Domain name (must resolve to this server's IP with CDN disabled): " domain || return 0
     domain=$(normalize_domain "$domain")
@@ -797,6 +825,12 @@ EOF
     install -m 600 -o root -g root /dev/null "$HY2_META"
     printf 'SERVER_IP=%s\nDOMAIN=%s\nPORT=%s\nPASSWORD=%s\nEMAIL=%s\nBW_UP=%s\nBW_DOWN=%s\n' \
         "$server_ip" "$domain" "$port" "$password" "$email" "$bw_up" "$bw_down" > "$HY2_META"
+    if [ -n "$HOP_RANGE" ]; then
+        hop_apply "$HOP_RANGE" "$port" && meta_set_hop "$HY2_META" "$HOP_RANGE" \
+            || warn "Port hopping was not enabled; use the menu option later to retry."
+    else
+        hop_remove
+    fi
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
@@ -832,7 +866,7 @@ EOF
         warn "Check DNS, TCP port 80 reachability, Cloudflare CDN (must be off), and firewall rules."
         warn "Config saved to $HY2_CONFIG. After fixing, run: systemctl restart $SERVICE"
     fi
-    firewall_hint "Hysteria 2 uses ${port}/udp; ACME HTTP-01 requires 80/tcp." "80/tcp" "${port}/udp"
+    firewall_hint "Hysteria 2 uses ${port}/udp${HOP_RANGE:+ (+ hopping ${HOP_RANGE}/udp)}; ACME HTTP-01 requires 80/tcp." "80/tcp" "${port}/udp" ${HOP_RANGE:+"${HOP_RANGE/-/:}/udp"}
     echo
 }
 
@@ -972,6 +1006,7 @@ remove_protocol() {
         warn "$label is not configured."; return 0
     fi
     confirm "Remove $label configuration${1:+ and associated files}?" || { warn "Canceled"; return 0; }
+    [ "$meta" = "$HY2_META" ] && hop_remove
     rm -f "$cfg" "$meta"
     [ $# -gt 0 ] && rm -rf "$@"
 
@@ -1066,6 +1101,7 @@ do_uninstall_all() {
               /etc/systemd/system/sing-box.service /etc/systemd/system/sing-box@.service
     fi
 
+    hop_remove
     rm -rf "$CONFIG_DIR" "$STATE_DIR" "$DROPIN_DIR"
     rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-singbox-quic.conf \
           "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
@@ -1113,7 +1149,7 @@ Network  : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem] | Outbound 
 2. Install / Reconfigure VLESS (REALITY + Vision)
 3. Remove Hysteria 2
 4. Remove VLESS
-5. Show connection info & client snippets
+5. Show connection info
 6. Show server configs ($CONFIG_DIR/*.json)
 7. Set outbound IP preference (auto / 46 / 4 / 64 / 6)
 8. Toggle Hysteria 2 ignore_client_bandwidth (force bidirectional BBR)
@@ -1130,6 +1166,9 @@ Network  : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem] | Outbound 
 15. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
 16. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
 17. Remove custom sysctl tuning
+
+--- Port Hopping ---
+18. Set / change / disable Hysteria 2 UDP port hopping
 0. Exit
 EOF
 }
@@ -1143,7 +1182,7 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-17]: " choice || exit 0
+        read -rp "Select an option [0-18]: " choice || exit 0
         case $choice in
             1)  do_install_hy2 ;;
             2)  do_install_vless ;;
@@ -1162,6 +1201,7 @@ main() {
             15) do_tune_udp ;;
             16) do_tune_tcp_bbr ;;
             17) do_remove_tuning ;;
+            18) do_port_hop "$HY2_META" ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac

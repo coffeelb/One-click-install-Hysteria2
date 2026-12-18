@@ -6,9 +6,9 @@ Hardened Bash one-click installers for **Hysteria 2** (official `apernet/hysteri
 
 | Script | Core | Purpose |
 | :--- | :--- | :--- |
-| **`hysteria2.sh` (Recommended for Hysteria 2)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free, optional ZeroSSL fallback), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignoreClientBandwidth` toggle (forces bidirectional BBR), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
-| **`vless.sh` (Recommended for VLESS REALITY)** | Official `XTLS/Xray-core` (`XTLS/Xray-install`) | Native **VLESS + TCP + REALITY + XTLS-Vision** on `443/tcp` (no domain or certificate needed, `--without-geodata`), pre-flight `xray run -test` validation, live status menu, optional kernel TCP BBR + 16 MB buffer tuning, and ready-to-paste URI / **SingGate JSON** / **MimoGate YAML** snippets. |
-| **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or **Hysteria 2**, with ACME HTTP-01 + optional ZeroSSL fallback, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignore_client_bandwidth` toggle, optional menu-driven sysctl tuning, modular `/etc/sing-box/*.json` configs, and URI / SingGate / MimoGate snippets. |
+| **`hysteria2.sh` (Recommended for Hysteria 2)** | Official `apernet/hysteria` (`get.hy2.sh`) | Hysteria 2 with ACME HTTP-01 (`type: http`, leaves `443/tcp` free, optional ZeroSSL fallback), static masquerade page, live status menu, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignoreClientBandwidth` toggle (forces bidirectional BBR), optional menu-driven sysctl tuning (16 MB UDP buffers / TCP BBR + 16 MB TCP/UDP buffers), and ready-to-paste share URI. |
+| **`vless.sh` (Recommended for VLESS REALITY)** | Official `XTLS/Xray-core` (`XTLS/Xray-install`) | Native **VLESS + TCP + REALITY + XTLS-Vision** on `443/tcp` (no domain or certificate needed, `--without-geodata`), pre-flight `xray run -test` validation, live status menu, optional kernel TCP BBR + 16 MB buffer tuning, and ready-to-paste share URI. |
+| **`singbox.sh`** | Official `sing-box` (`sing-box.app/install.sh`) | Unified `sing-box` installer for **VLESS (REALITY + XTLS-Vision)** and/or **Hysteria 2**, with ACME HTTP-01 + optional ZeroSSL fallback, optional outbound IP preference (`auto` / `46` / `4` / `64` / `6`), optional `ignore_client_bandwidth` toggle, optional menu-driven sysctl tuning, modular `/etc/sing-box/*.json` configs, and share URIs. |
 
 > **Recommended dual-protocol setup:** Use **`hysteria2.sh`** for Hysteria 2 (official `apernet/hysteria` core on UDP) and **`vless.sh`** for VLESS REALITY on `443/tcp` (official `XTLS/Xray-core`). Because `hysteria2.sh` uses `acme.type: http` (`80/tcp` only), both run side-by-side on the same server without port conflicts.
 
@@ -36,8 +36,8 @@ systemd is required, so OpenWrt / Alpine / NixOS are not supported. Run with `ba
 
 ## Recover connection details
 
-- With **`hysteria2.sh`** or **`vless.sh`**: run the script and choose option **`2` (`Show connection info & client snippets`)** to print parameters, share URI, SingGate JSON, and MimoGate YAML at any time (or option **`3`** to view the raw server config).
-- With **`singbox.sh`**: run the script and choose option **`5` (`Show connection info & client snippets`)** (or option **`6`** to view the raw server configs).
+- With **`hysteria2.sh`** or **`vless.sh`**: run the script and choose option **`2` (`Show connection info`)** to print parameters and the share URI at any time (or option **`3`** to view the raw server config).
+- With **`singbox.sh`**: run the script and choose option **`5` (`Show connection info`)** (or option **`6`** to view the raw server configs).
 - Or inspect the raw server config manually:
 
 ```bash

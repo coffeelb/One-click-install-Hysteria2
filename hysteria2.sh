@@ -416,21 +416,24 @@ print_hy2_info() {
         return 1
     fi
 
-    local domain port password email bw_up bw_down server_ip yaml_server bw_line sb_bw="" mg_bw=""
+    local domain port password email bw_up bw_down server_ip bw_line hop hop_line="" hop_q=""
     domain=$(meta_get "$META_FILE" DOMAIN);     port=$(meta_get "$META_FILE" PORT)
     password=$(meta_get "$META_FILE" PASSWORD); email=$(meta_get "$META_FILE" EMAIL)
     bw_up=$(meta_get "$META_FILE" BW_UP);       bw_down=$(meta_get "$META_FILE" BW_DOWN)
+    hop=$(meta_get "$META_FILE" HOP 2>/dev/null || true)
     server_ip=$(meta_get "$META_FILE" SERVER_IP 2>/dev/null || true)
     [ -n "$server_ip" ] || server_ip=$(detect_public_ip || true)
     [ -n "$server_ip" ] || server_ip=$domain
-    [[ $server_ip == *:* ]] && yaml_server=$(quote_str "$server_ip") || yaml_server=$server_ip
 
     if [ "${bw_up:-0}" = "0" ] && [ "${bw_down:-0}" = "0" ]; then
         bw_line="Unlimited (no server cap; client controls BBR vs Brutal)"
     else
         bw_line="${bw_up:-0} Mbps server upload (client download) / ${bw_down:-0} Mbps server download (client upload)"
-        [ "${bw_down:-0}" != "0" ] && sb_bw+=$'\n'"  \"up_mbps\": $bw_down," && mg_bw+=$'\n'"    up: \"$bw_down Mbps\""
-        [ "${bw_up:-0}" != "0" ]   && sb_bw+=$'\n'"  \"down_mbps\": $bw_up," && mg_bw+=$'\n'"    down: \"$bw_up Mbps\""
+    fi
+
+    if [ -n "$hop" ]; then
+        hop_line="  Port hopping   : $hop/udp (server redirects to $port)"$'\n'
+        hop_q="&mport=$hop"
     fi
 
     cat <<EOF
@@ -438,37 +441,102 @@ ${CYAN}[Hysteria 2 (Official Core)]${NC}
   Server IP      : $server_ip
   Domain / SNI   : $domain
   Port           : $port/udp
-  Password       : $password
+${hop_line}  Password       : $password
   ACME email     : $email
   Config         : $CONFIG_FILE
   Masquerade page: $MASQ_DIR/index.html
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$CONFIG_FILE")
   Force BBR      : $(detect_ignore_bw "$CONFIG_FILE")
-  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}#$(url_encode "$domain")
-
-  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
-{
-  "type": "hysteria2",
-  "tag": "main-out",
-  "server": $(quote_str "$server_ip"),
-  "server_port": $port,
-  "password": $(quote_str "$password"),${sb_bw}
-  "tls": {
-    "enabled": true,
-    "server_name": $(quote_str "$domain")
-  }
+  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
+EOF
 }
 
-  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
-  - name: main-out
-    type: hysteria2
-    server: $yaml_server
-    port: $port
-    password: $(quote_str "$password")${mg_bw}
-    sni: $domain
-    skip-cert-verify: false
+# ---- Port hopping (UDP range redirected to the Hysteria 2 listen port) ----
+HOP_SERVICE=hy2-port-hop.service
+HOP_UNIT=/etc/systemd/system/$HOP_SERVICE
+
+valid_hop_range() {
+    local a b
+    [[ $1 =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+    a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
+    valid_port "$a" && valid_port "$b" && (( a < b ))
+}
+
+hop_remove() {
+    if [ -f "$HOP_UNIT" ]; then
+        systemctl disable --now "$HOP_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$HOP_UNIT"
+        systemctl daemon-reload
+    fi
+}
+
+# hop_apply RANGE(a-b) PORT: persist iptables REDIRECT rules via a systemd oneshot unit.
+hop_apply() {
+    local a=${1%-*} b=${1#*-} port=$2 rule
+    has_cmd iptables || { err "iptables not found. Install it first (e.g. apt -y install iptables)."; return 1; }
+    hop_remove
+    rule="-p udp --dport $a:$b -m comment --comment hy2-port-hop -j REDIRECT --to-ports $port"
+    cat > "$HOP_UNIT" <<EOF
+[Unit]
+Description=Hysteria 2 port hopping ($a-$b -> $port/udp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t nat -C PREROUTING $rule 2>/dev/null || iptables -t nat -A PREROUTING $rule'
+ExecStart=-/bin/sh -c 'ip6tables -t nat -C PREROUTING $rule 2>/dev/null || ip6tables -t nat -A PREROUTING $rule'
+ExecStop=-/bin/sh -c 'iptables -t nat -D PREROUTING $rule'
+ExecStop=-/bin/sh -c 'ip6tables -t nat -D PREROUTING $rule'
+
+[Install]
+WantedBy=multi-user.target
 EOF
+    systemctl daemon-reload
+    if systemctl enable --now "$HOP_SERVICE" >/dev/null 2>&1; then
+        info "Port hopping enabled: UDP $a-$b -> $port"
+    else
+        err "Failed to enable $HOP_SERVICE. Check: journalctl -u $HOP_SERVICE"; return 1
+    fi
+}
+
+# Prompt for a hop range; result in $HOP_RANGE (empty = disabled). $1 = previous value.
+ask_hop_range() {
+    local prev=$1 in
+    while true; do
+        read -rp "UDP port hopping range, e.g. 20000-30000 (Enter = ${prev:-disabled}, 0 = disable): " in || return 1
+        in=$(trim_ws "$in")
+        [ -z "$in" ] && in=${prev:-0}
+        if [ "$in" = 0 ]; then HOP_RANGE=""; return 0; fi
+        valid_hop_range "$in" && { HOP_RANGE=$in; return 0; }
+        err "Invalid range: $in (format START-END, START < END, within 1-65535)"
+    done
+}
+
+# Update the HOP= entry of a metadata file.
+meta_set_hop() {
+    local f=$1 r=$2
+    sed -i '/^HOP=/d' "$f"
+    [ -n "$r" ] && printf 'HOP=%s\n' "$r" >> "$f"
+    return 0
+}
+
+do_port_hop() {
+    local meta=$1 port prev
+    [ -s "$meta" ] || { warn "Hysteria 2 is not configured yet. Install it first."; return 1; }
+    port=$(meta_get "$meta" PORT) || return 1
+    prev=$(meta_get "$meta" HOP 2>/dev/null || true)
+    ask_hop_range "$prev" || return 0
+    if [ -n "$HOP_RANGE" ]; then
+        hop_apply "$HOP_RANGE" "$port" || return 1
+        firewall_hint "Port hopping needs ${HOP_RANGE}/udp open." "${HOP_RANGE/-/:}/udp"
+    else
+        hop_remove; info "Port hopping disabled."
+    fi
+    meta_set_hop "$meta" "$HOP_RANGE"
+    echo; print_hy2_info
 }
 
 wait_acme_cert() {
@@ -486,7 +554,7 @@ wait_acme_cert() {
 }
 
 do_install() {
-    local port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto prev_ignore_bw=off ok=0
+    local hop_prev hop_ok=1 port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto prev_ignore_bw=off ok=0
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -501,6 +569,9 @@ do_install() {
     port=$(trim_ws "${port:-8443}")
     valid_port "$port" || { err "Invalid port: $port"; return 1; }
     port=$((10#$port))
+
+    hop_prev=$(meta_get "$META_FILE" HOP 2>/dev/null || true)
+    ask_hop_range "$hop_prev" || return 0
 
     read -rp "Domain name (must resolve to this server's IP with CDN disabled): " domain || return 0
     domain=$(normalize_domain "$domain")
@@ -586,6 +657,12 @@ EOF
     install -m 600 -o root -g root /dev/null "$META_FILE"
     printf 'SERVER_IP=%s\nDOMAIN=%s\nPORT=%s\nPASSWORD=%s\nEMAIL=%s\nBW_UP=%s\nBW_DOWN=%s\n' \
         "$server_ip" "$domain" "$port" "$password" "$email" "$bw_up" "$bw_down" > "$META_FILE"
+    if [ -n "$HOP_RANGE" ]; then
+        hop_apply "$HOP_RANGE" "$port" && meta_set_hop "$META_FILE" "$HOP_RANGE" \
+            || warn "Port hopping was not enabled; use the menu option later to retry."
+    else
+        hop_remove
+    fi
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
@@ -616,7 +693,7 @@ EOF
         warn "Check DNS, TCP port 80 reachability, Cloudflare CDN (must be off), and firewall rules."
         warn "Configuration saved to $CONFIG_FILE. After fixing, run: systemctl restart $SERVICE"
     fi
-    firewall_hint "Hysteria 2 uses ${port}/udp; ACME HTTP-01 requires 80/tcp." "80/tcp" "${port}/udp"
+    firewall_hint "Hysteria 2 uses ${port}/udp${HOP_RANGE:+ (+ hopping ${HOP_RANGE}/udp)}; ACME HTTP-01 requires 80/tcp." "80/tcp" "${port}/udp" ${HOP_RANGE:+"${HOP_RANGE/-/:}/udp"}
     echo
 }
 
@@ -661,6 +738,7 @@ do_uninstall() {
     info "Running the official uninstaller ..."
     run_official_installer --remove || warn "The official uninstaller returned nonzero; continuing cleanup."
 
+    hop_remove
     rm -rf "$CONFIG_DIR"
     rm -f "$SYSCTL_FILE" /etc/sysctl.d/99-hysteria2-udp.conf \
           "/etc/systemd/system/multi-user.target.wants/$SERVICE" \
@@ -704,7 +782,7 @@ Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 
 --- Configuration ---
 1. Install / Reconfigure Hysteria 2
-2. Show connection info & client snippets
+2. Show connection info
 3. Show server config ($CONFIG_FILE)
 4. Set outbound IP preference (auto / 46 / 4 / 64 / 6)
 5. Toggle ignoreClientBandwidth (force bidirectional BBR)
@@ -721,6 +799,9 @@ Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 12. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
 13. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
 14. Remove custom sysctl tuning
+
+--- Port Hopping ---
+15. Set / change / disable UDP port hopping
 0. Exit
 EOF
 }
@@ -734,7 +815,7 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-14]: " choice || exit 0
+        read -rp "Select an option [0-15]: " choice || exit 0
         case $choice in
             1)  do_install ;;
             2)  echo; print_hy2_info ;;
@@ -750,6 +831,7 @@ main() {
             12) do_tune_udp ;;
             13) do_tune_tcp_bbr ;;
             14) do_remove_tuning ;;
+            15) do_port_hop "$META_FILE" ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac

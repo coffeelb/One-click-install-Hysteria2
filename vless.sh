@@ -281,13 +281,12 @@ print_vless_info() {
         return 1
     fi
 
-    local host port uuid sni privkey pubkey sid remark yaml_host
+    local host port uuid sni privkey pubkey sid remark
     host=$(meta_get "$META_FILE" HOST);         port=$(meta_get "$META_FILE" PORT)
     uuid=$(meta_get "$META_FILE" UUID);         sni=$(meta_get "$META_FILE" SNI)
     privkey=$(meta_get "$META_FILE" PRIVATE_KEY 2>/dev/null || sed -n 's/.*"privateKey":[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" 2>/dev/null | head -n1)
     pubkey=$(meta_get "$META_FILE" PUBLIC_KEY); sid=$(meta_get "$META_FILE" SHORT_ID)
     remark=$(meta_get "$META_FILE" REMARK)
-    [[ $host == *:* ]] && yaml_host=$(quote_str "$host") || yaml_host=$host
 
     cat <<EOF
 ${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
@@ -303,48 +302,6 @@ ${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
   Short ID       : $sid
   Config         : $CONFIG_FILE
   Client URL     : vless://${uuid}@$(format_uri_host "$host"):${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "$sni")&fp=chrome&pbk=$(url_encode "$pubkey")&sid=${sid}&type=tcp#$(url_encode "$remark")
-
-  ${YELLOW}SingGate / sing-box outbound (JSON):${NC}
-{
-  "type": "vless",
-  "tag": "main-out",
-  "server": $(quote_str "$host"),
-  "server_port": $port,
-  "uuid": $(quote_str "$uuid"),
-  "flow": "xtls-rprx-vision",
-  "packet_encoding": "xudp",
-  "tls": {
-    "enabled": true,
-    "server_name": $(quote_str "$sni"),
-    "utls": {
-      "enabled": true,
-      "fingerprint": "chrome"
-    },
-    "reality": {
-      "enabled": true,
-      "public_key": $(quote_str "$pubkey"),
-      "short_id": $(quote_str "$sid")
-    }
-  }
-}
-
-  ${YELLOW}MimoGate / Mihomo proxy (YAML):${NC}
-  - name: main-out
-    type: vless
-    server: $yaml_host
-    port: $port
-    uuid: $uuid
-    network: tcp
-    tls: true
-    udp: true
-    flow: xtls-rprx-vision
-    packet-encoding: xudp
-    servername: $sni
-    client-fingerprint: chrome
-    reality-opts:
-      public-key: $pubkey
-      short-id: "$sid"
-      support-x25519mlkem768: true
 EOF
 }
 
@@ -591,7 +548,7 @@ Network : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem]
 
 --- Configuration ---
 1. Install / Reconfigure VLESS REALITY
-2. Show connection info & client snippets
+2. Show connection info
 3. Show server config ($CONFIG_FILE)
 
 --- Service ---
