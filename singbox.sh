@@ -601,7 +601,7 @@ ${hop_line}  Password       : $password
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$BASE_CONFIG")
   Force BBR      : $(detect_ignore_bw "$HY2_CONFIG")
-  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
+  Client URL     : hysteria2://$(url_encode "$password")@$(format_uri_host "$server_ip"):${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
 EOF
 }
 

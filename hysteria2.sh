@@ -39,6 +39,7 @@ trim_ws() {
     printf '%s' "${s%"${s##*[![:space:]]}"}"
 }
 
+format_uri_host() { [[ $1 == *:* ]] && printf '[%s]' "$1" || printf '%s' "$1"; }
 valid_port()   { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]; }
 valid_email()  { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
@@ -448,7 +449,7 @@ ${hop_line}  Password       : $password
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$CONFIG_FILE")
   Force BBR      : $(detect_ignore_bw "$CONFIG_FILE")
-  Client URL     : hysteria2://$(url_encode "$password")@${domain}:${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
+  Client URL     : hysteria2://$(url_encode "$password")@$(format_uri_host "$server_ip"):${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
 EOF
 }
 
