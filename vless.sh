@@ -167,6 +167,15 @@ detect_public_ip() {
     return 1
 }
 
+check_reality_target() {
+    local out cmd=(openssl s_client -connect "${1}:443" -servername "$1" -tls1_3 -alpn h2)
+    has_cmd openssl || return 2
+    has_cmd timeout && cmd=(timeout 5 "${cmd[@]}")
+    out=$("${cmd[@]}" </dev/null 2>&1) || return 1
+    printf '%s\n' "$out" | grep -qiE 'Protocol[[:space:]]*:[[:space:]]*TLSv1\.3|New, TLSv1\.3' \
+        && printf '%s\n' "$out" | grep -qiE 'ALPN protocol:[[:space:]]*h2'
+}
+
 firewall_hint() {
     local desc=$1; shift
     local ports=("$@") ufw_cmd="" fcmd="" p
@@ -219,9 +228,9 @@ fmt_bytes() {
     fi
 }
 
-# Menu option: enable kernel TCP BBR + fq and raise TCP/UDP buffers to >=16 MB.
+# Menu option: enable kernel TCP BBR + fq, raise buffers (>=16 MB) and connection backlogs.
 do_tune_tcp_bbr() {
-    local target=16777216 rmem wmem tr_max tw_max lines=""
+    local target=16777216 rmem wmem tr_max tw_max kv p v cur lines=""
     has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
 
     if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
@@ -239,18 +248,20 @@ do_tune_tcp_bbr() {
     (( 10#${tr_max:-0} < target )) && tr_max=$target
     (( 10#${tw_max:-0} < target )) && tw_max=$target
 
-    lines+="net.core.rmem_max = $rmem"$'\n'
-    lines+="net.core.wmem_max = $wmem"$'\n'
-    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
-    lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
-    lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'
-    lines+="net.ipv4.tcp_mtu_probing = 1"$'\n'
+    lines+="net.core.rmem_max = $rmem"$'\n'"net.core.wmem_max = $wmem"$'\n'
+    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'"net.ipv4.tcp_wmem = 4096 131072 $tw_max"$'\n'
+    for kv in core.somaxconn:4096 core.netdev_max_backlog:4096 ipv4.tcp_max_syn_backlog:8192; do
+        p="/proc/sys/net/${kv%%:*}"; p=${p//./\/}; v=${kv##*:}
+        [ -r "$p" ] && cur=$(cat "$p" 2>/dev/null || echo 0) && (( 10#${cur:-0} < v )) && lines+="net.${kv%%:*} = $v"$'\n'
+    done
+    [ -e /proc/sys/net/ipv4/tcp_notsent_lowat ] && lines+="net.ipv4.tcp_notsent_lowat = 131072"$'\n'
+    lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'"net.ipv4.tcp_mtu_probing = 1"$'\n'
 
     mkdir -p "$(dirname "$SYSCTL_FILE")"
     printf '%s' "$lines" > "$SYSCTL_FILE"
     chmod 644 "$SYSCTL_FILE"
     if has_cmd sysctl && sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-        info "Applied kernel TCP BBR/fq + 16 MB TCP/UDP buffer tuning ($SYSCTL_FILE)."
+        info "Applied kernel TCP BBR/fq + 16 MB buffer + queue tuning ($SYSCTL_FILE)."
         if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
             systemctl restart "$SERVICE" && info "Restarted $SERVICE so new socket buffers take effect."
         fi
@@ -306,7 +317,7 @@ EOF
 }
 
 do_install() {
-    local port sni host detected_ip remark uuid kp privkey pubkey sid listen_addr svcuser bak=""
+    local port sni host detected_ip remark uuid kp privkey pubkey sid listen_addr svcuser bak="" st pq
 
     echo
     info "VLESS REALITY + XTLS-Vision installation wizard (press Enter to accept defaults)"
@@ -325,6 +336,10 @@ do_install() {
     read -rp "REALITY target SNI (TLS 1.3 + H2 site, default www.nvidia.com): " sni || return 0
     sni=$(normalize_domain "${sni:-www.nvidia.com}")
     valid_domain "$sni" || { err "Invalid SNI domain: $sni"; return 1; }
+
+    check_reality_target "$sni"; st=$?
+    [ "$st" -eq 0 ] && info "Target ${sni}:443 supports TLS 1.3 and H2."
+    [ "$st" -eq 1 ] && { warn "Could not verify TLS 1.3 + H2 on ${sni}:443."; confirm "Continue with $sni anyway?" || return 0; }
 
     detected_ip=$(detect_public_ip || true)
     if [ -n "$detected_ip" ]; then
@@ -368,6 +383,12 @@ do_install() {
     run_official_installer install --without-geodata || die "The official Xray-core installer failed."
     has_cmd xray || die "xray binary not found after installation."
 
+    local ping_cmd=(xray tls ping "$sni")
+    has_cmd timeout && ping_cmd=(timeout 5 "${ping_cmd[@]}")
+    pq=$("${ping_cmd[@]}" 2>/dev/null | sed -n 's/.*TLS Post-Quantum key exchange:[[:space:]]*//p' | head -n1 || true)
+    [[ -n $pq && $pq != true* && $pq != *X25519* ]] \
+        && warn "Target ${sni} negotiated '$pq' (REALITY requires X25519 or X25519MLKEM768)."
+
     [ -n "$uuid" ] || uuid=$(xray uuid) || die "Failed to generate UUID."
     if [ -n "$privkey" ]; then
         kp=$(xray x25519 -i "$privkey") || die "Failed to derive public key from private key."
@@ -389,6 +410,9 @@ do_install() {
   "log": {
     "access": "none",
     "loglevel": "warning"
+  },
+  "policy": {
+    "levels": { "0": { "bufferSize": 512 } }
   },
   "inbounds": [
     {
@@ -419,15 +443,6 @@ do_install() {
             $(quote_str "$sid")
           ]
         }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ],
-        "routeOnly": true
       }
     }
   ],
@@ -560,7 +575,7 @@ Network : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem]
 9. Uninstall Xray completely
 
 --- System Tuning (Optional) ---
-10. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+10. Enable kernel TCP BBR + fq + 16 MB buffers + queue tuning
 11. Remove custom sysctl tuning
 0. Exit
 EOF

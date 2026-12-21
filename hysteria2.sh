@@ -213,9 +213,9 @@ do_tune_udp() {
         "16 MB UDP buffer tuning"
 }
 
-# Menu option: enable kernel TCP BBR + fq and raise TCP/UDP buffers to >=16 MB.
+# Menu option: enable kernel TCP BBR + fq, raise buffers (>=16 MB) and connection backlogs.
 do_tune_tcp_bbr() {
-    local target=16777216 rmem wmem tr_max tw_max lines=""
+    local target=16777216 rmem wmem tr_max tw_max kv p v cur lines=""
     has_cmd modprobe && modprobe tcp_bbr 2>/dev/null || true
 
     if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
@@ -233,14 +233,16 @@ do_tune_tcp_bbr() {
     (( 10#${tr_max:-0} < target )) && tr_max=$target
     (( 10#${tw_max:-0} < target )) && tw_max=$target
 
-    lines+="net.core.rmem_max = $rmem"$'\n'
-    lines+="net.core.wmem_max = $wmem"$'\n'
-    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'
-    lines+="net.ipv4.tcp_wmem = 4096 65536 $tw_max"$'\n'
-    lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'
-    lines+="net.ipv4.tcp_mtu_probing = 1"$'\n'
+    lines+="net.core.rmem_max = $rmem"$'\n'"net.core.wmem_max = $wmem"$'\n'
+    lines+="net.ipv4.tcp_rmem = 4096 131072 $tr_max"$'\n'"net.ipv4.tcp_wmem = 4096 131072 $tw_max"$'\n'
+    for kv in core.somaxconn:4096 core.netdev_max_backlog:4096 ipv4.tcp_max_syn_backlog:8192; do
+        p="/proc/sys/net/${kv%%:*}"; p=${p//./\/}; v=${kv##*:}
+        [ -r "$p" ] && cur=$(cat "$p" 2>/dev/null || echo 0) && (( 10#${cur:-0} < v )) && lines+="net.${kv%%:*} = $v"$'\n'
+    done
+    [ -e /proc/sys/net/ipv4/tcp_notsent_lowat ] && lines+="net.ipv4.tcp_notsent_lowat = 131072"$'\n'
+    lines+="net.ipv4.tcp_slow_start_after_idle = 0"$'\n'"net.ipv4.tcp_mtu_probing = 1"$'\n'
 
-    apply_sysctl_file "$lines" "kernel TCP BBR/fq + 16 MB TCP/UDP buffer tuning"
+    apply_sysctl_file "$lines" "kernel TCP BBR/fq + 16 MB buffer + queue tuning"
 }
 
 do_remove_tuning() {
@@ -798,7 +800,7 @@ Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 
 --- System Tuning (Optional) ---
 12. Enable 16 MB UDP buffers (QUIC / Hysteria 2)
-13. Enable kernel TCP BBR + fq + 16 MB TCP/UDP buffers
+13. Enable kernel TCP BBR + fq + 16 MB buffers + queue tuning
 14. Remove custom sysctl tuning
 
 --- Port Hopping ---
