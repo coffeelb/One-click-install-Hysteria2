@@ -344,9 +344,11 @@ write_xray_config() {
     local listen_addr=$1 port=$2 uuid=$3 sni=$4 privkey=$5 sid=$6 g=${7:-off} cfg=${8:-$CONFIG_FILE}
     local sniff="" extra_out="" routing="" d list=""
     if [[ $g =~ ^[46]$ ]]; then
+        local strat=ForceIPv4
+        [ "$g" = 6 ] && strat=UseIPv6
         for d in "${GOOGLE_DOMAINS[@]}"; do list+="${list:+, }\"domain:$d\""; done
         sniff=$',\n      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }'
-        extra_out=$',\n    { "protocol": "freedom", "tag": "google-out", "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv'"$g"'" } } }'
+        extra_out=$',\n    { "protocol": "freedom", "tag": "google-out", "streamSettings": { "sockopt": { "domainStrategy": "'"$strat"'" } } }'
         routing=$',\n  "routing": { "rules": [{ "type": "field", "domain": ['"$list"$'], "outboundTag": "google-out" }] }'
     fi
     install -m 600 /dev/null "$cfg"
@@ -393,7 +395,7 @@ do_google_mode() {
     cur=$(detect_google_mode)
     echo
     info "Current Google AI / Gemini / Antigravity IP mode: $cur (excludes YouTube)"
-    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-only)  0. Cancel\n'
+    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-first, v4 fallback)  0. Cancel\n'
     read -rp "Select Google AI IP mode [0-3]: " choice || return 0
     case $choice in
         1) mode=off ;; 2) mode=4 ;; 3) mode=6 ;;

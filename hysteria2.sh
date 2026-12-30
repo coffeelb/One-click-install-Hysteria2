@@ -328,7 +328,7 @@ outbound_block() {
     printf '\noutbounds:\n  - name: direct\n    type: direct\n'
     [[ $ob =~ ^(46|4|64|6)$ ]] && printf '    direct:\n      mode: %s\n' "$ob"
     if [[ $g =~ ^[46]$ ]]; then
-        printf '  - name: google_v%s\n    type: direct\n    direct:\n      mode: %s\n\nacl:\n  inline:\n' "$g" "$g"
+        printf '  - name: google_v%s\n    type: direct\n    direct:\n      mode: %s\n\nacl:\n  inline:\n' "$g" "$([ "$g" = 6 ] && echo 64 || echo 4)"
         for d in "${GOOGLE_DOMAINS[@]}"; do
             printf '    - google_v%s(suffix:%s)\n' "$g" "$d"
         done
@@ -458,7 +458,7 @@ do_google_mode() {
     cur=$(detect_google_mode "$CONFIG_FILE")
     echo
     info "Current Google AI / Gemini / Antigravity IP mode: $cur (excludes YouTube)"
-    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-only)  0. Cancel\n'
+    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-first, v4 fallback)  0. Cancel\n'
     read -rp "Select Google AI IP mode [0-3]: " choice || return 0
     case $choice in
         1) mode=off ;; 2) mode=4 ;; 3) mode=6 ;;
