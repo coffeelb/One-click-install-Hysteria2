@@ -205,21 +205,35 @@ check_ipv6_slaac() {
         warn "Broken SLAAC IPv6 on $iface: static $good works, SLAAC ${dead[*]} times out."
         read -rp "Disable SLAAC on $iface and remove dead address(es)? [Y/n]: " ans || return 0
         [[ $ans =~ ^[Nn]$ ]] && { warn "Skipped IPv6 SLAAC fix on $iface."; continue; }
+        local has_static_gw=0 np_conf
+        ip -6 route show default dev "$iface" 2>/dev/null | grep -q 'proto static' && has_static_gw=1
         mkdir -p /etc/sysctl.d
         conf="/etc/sysctl.d/99-disable-ra-${iface//[^A-Za-z0-9_.-]/_}.conf"
-        { ip -6 route show default dev "$iface" 2>/dev/null | grep -q 'proto static' \
-            && printf 'net.ipv6.conf.%s.accept_ra = 0\n' "$iface"
+        { [ "$has_static_gw" = 1 ] && printf 'net.ipv6.conf.%s.accept_ra = 0\n' "$iface"
           printf 'net.ipv6.conf.%s.autoconf = 0\n' "$iface"; } > "$conf" && chmod 644 "$conf"
         (has_cmd sysctl && sysctl -p "$conf" >/dev/null 2>&1) \
             && info "Saved $conf." || warn "Could not apply $conf (read-only /proc/sys)."
+        if [ "$has_static_gw" = 1 ] && has_cmd netplan && systemctl is-active --quiet systemd-networkd 2>/dev/null && compgen -G '/etc/netplan/*.yaml' >/dev/null; then
+            [ -d /etc/cloud/cloud.cfg.d ] && [ ! -f /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg ] \
+                && printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+            np_conf="/etc/netplan/99-disable-ra-${iface//[^A-Za-z0-9_.-]/_}.yaml"
+            printf 'network:\n  version: 2\n  ethernets:\n    %s:\n      accept-ra: false\n      dhcp6: false\n' "$iface" > "$np_conf" && chmod 600 "$np_conf"
+            if netplan generate >/dev/null 2>&1 && netplan apply >/dev/null 2>&1; then
+                info "Applied netplan IPv6AcceptRA=no ($np_conf)."
+            else
+                rm -f "$np_conf"
+                warn "netplan rejected $np_conf (reverted); set accept-ra: false manually in /etc/netplan/."
+            fi
+        elif grep -qs "$iface" /etc/network/interfaces 2>/dev/null; then
+            warn "For reboot persistence, set accept_ra 0 for $iface in /etc/network/interfaces."
+        fi
         for cidr in "${dead[@]}"; do
+            ip -6 -o addr show dev "$iface" 2>/dev/null | grep -Fq " $cidr " || continue
             ip -6 addr del "$cidr" dev "$iface" 2>/dev/null \
                 && info "Removed $cidr from $iface." || warn "Failed to remove $cidr."
         done
         out=$(probe_ipv6) && info "IPv6 outbound restored ($out)." \
             || warn "Default IPv6 still timed out; check: ip -6 route show default"
-        { ls /etc/netplan/*.yaml >/dev/null 2>&1 || grep -qs "$iface" /etc/network/interfaces 2>/dev/null; } \
-            && warn "For reboot persistence, set accept-ra: false (netplan) or accept_ra 0 (/etc/network/interfaces)."
     done
     return 0
 }
