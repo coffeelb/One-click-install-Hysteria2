@@ -206,7 +206,11 @@ check_ipv6_slaac() {
         read -rp "Disable SLAAC on $iface and remove dead address(es)? [Y/n]: " ans || return 0
         [[ $ans =~ ^[Nn]$ ]] && { warn "Skipped IPv6 SLAAC fix on $iface."; continue; }
         local has_static_gw=0 np_conf
-        ip -6 route show default dev "$iface" 2>/dev/null | grep -q 'proto static' && has_static_gw=1
+        ip -6 route show default 2>/dev/null | awk -v d="$iface" '
+            /^default/ { st = ($0 ~ /proto static/); if (st && $0 ~ "dev " d "([[:space:]]|$)") ok = 1; next }
+            st && $0 ~ "dev " d "([[:space:]]|$)" { ok = 1 }
+            END { exit !ok }
+        ' && has_static_gw=1
         mkdir -p /etc/sysctl.d
         conf="/etc/sysctl.d/99-disable-ra-${iface//[^A-Za-z0-9_.-]/_}.conf"
         { [ "$has_static_gw" = 1 ] && printf 'net.ipv6.conf.%s.accept_ra = 0\n' "$iface"
