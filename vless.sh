@@ -338,6 +338,102 @@ do_remove_tuning() {
     info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
 }
 
+GOOGLE_DOMAINS=(google.com googleapis.com gstatic.com googleusercontent.com google goog deepmind.com ai.google.dev)
+
+write_xray_config() {
+    local listen_addr=$1 port=$2 uuid=$3 sni=$4 privkey=$5 sid=$6 g=${7:-off} cfg=${8:-$CONFIG_FILE}
+    local sniff="" extra_out="" routing="" d list=""
+    if [[ $g =~ ^[46]$ ]]; then
+        for d in "${GOOGLE_DOMAINS[@]}"; do list+="${list:+, }\"domain:$d\""; done
+        sniff=$',\n      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }'
+        extra_out=$',\n    { "protocol": "freedom", "tag": "google-out", "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv'"$g"'" } } }'
+        routing=$',\n  "routing": { "rules": [{ "type": "field", "domain": ['"$list"$'], "outboundTag": "google-out" }] }'
+    fi
+    install -m 600 /dev/null "$cfg"
+    cat > "$cfg" <<EOF
+{
+  "log": { "access": "none", "loglevel": "warning" },
+  "policy": { "levels": { "0": { "bufferSize": 512 } } },
+  "inbounds": [
+    {
+      "tag": "vless-reality-in",
+      "listen": $(quote_str "$listen_addr"),
+      "port": $port,
+      "protocol": "vless",
+      "settings": { "clients": [{ "id": $(quote_str "$uuid"), "flow": "xtls-rprx-vision" }], "decryption": "none" },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "dest": $(quote_str "${sni}:443"),
+          "xver": 0,
+          "serverNames": [$(quote_str "$sni")],
+          "privateKey": $(quote_str "$privkey"),
+          "shortIds": [$(quote_str "$sid")]
+        }
+      }${sniff}
+    }
+  ],
+  "outbounds": [
+    { "protocol": "freedom", "tag": "direct" }${extra_out}
+  ]${routing}
+}
+EOF
+}
+
+detect_google_mode() {
+    local g
+    g=$(meta_get "$META_FILE" GOOGLE_IP 2>/dev/null || echo off)
+    [[ $g =~ ^[46]$ ]] && printf '%s' "$g" || printf 'off'
+}
+
+do_google_mode() {
+    [ -s "$META_FILE" ] && [ -s "$CONFIG_FILE" ] || { warn "VLESS REALITY is not configured yet. Run option 1 first."; return 1; }
+    local cur choice mode port uuid sni privkey sid listen_addr svcuser bak
+    cur=$(detect_google_mode)
+    echo
+    info "Current Google AI / Gemini / Antigravity IP mode: $cur (excludes YouTube)"
+    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-only)  0. Cancel\n'
+    read -rp "Select Google AI IP mode [0-3]: " choice || return 0
+    case $choice in
+        1) mode=off ;; 2) mode=4 ;; 3) mode=6 ;;
+        0|"") return 0 ;; *) warn "Invalid option: $choice"; return 1 ;;
+    esac
+    [ "$cur" = "$mode" ] && { info "Google AI IP mode is already $mode."; return 0; }
+    if [ "$mode" = "6" ]; then
+        check_ipv6_slaac
+        if ! probe_ipv6 >/dev/null; then
+            warn "Default IPv6 outbound unavailable; Google AI IPv6-only will break Google/Gemini/Antigravity traffic."
+            confirm "Continue anyway?" || return 0
+        fi
+    fi
+    port=$(meta_get "$META_FILE" PORT) && uuid=$(meta_get "$META_FILE" UUID) && sni=$(meta_get "$META_FILE" SNI) \
+        && sid=$(meta_get "$META_FILE" SHORT_ID) || { err "Incomplete metadata in $META_FILE."; return 1; }
+    privkey=$(meta_get "$META_FILE" PRIVATE_KEY 2>/dev/null || sed -n 's/.*"privateKey":[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n1)
+    [ -n "$privkey" ] || { err "Could not read privateKey from $META_FILE or $CONFIG_FILE."; return 1; }
+    listen_addr=$(sed -n 's/.*"listen":[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n1)
+    [ -n "$listen_addr" ] || listen_addr=$(detect_listen_addr)
+    svcuser=$(service_user)
+    bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") && cp -a "$CONFIG_FILE" "$bak" || { rm -f "${bak:-}"; err "Backup failed."; return 1; }
+    write_xray_config "$listen_addr" "$port" "$uuid" "$sni" "$privkey" "$sid" "$mode" "$CONFIG_FILE"
+    chown "$svcuser" "$CONFIG_FILE" 2>/dev/null || chmod 644 "$CONFIG_FILE"
+    if ! xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1; then
+        err "Xray rejected updated config; restoring backup."
+        xray run -test -config "$CONFIG_FILE" || true
+        mv -f "$bak" "$CONFIG_FILE"; return 1
+    fi
+    sed -i '/^GOOGLE_IP=/d' "$META_FILE"
+    printf 'GOOGLE_IP=%s\n' "$mode" >> "$META_FILE"
+    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+        systemctl restart "$SERVICE" && sleep 1 && systemctl is-active --quiet "$SERVICE" 2>/dev/null \
+            && info "Google AI IP mode set to $mode (restarted $SERVICE)." \
+            || { mv -f "$bak" "$CONFIG_FILE"; sed -i '/^GOOGLE_IP=/d' "$META_FILE"; printf 'GOOGLE_IP=%s\n' "$cur" >> "$META_FILE"; systemctl restart "$SERVICE" 2>/dev/null || true; err "Restart failed; restored previous $CONFIG_FILE."; return 1; }
+    else
+        info "Google AI IP mode set to $mode."
+    fi
+    rm -f "$bak"
+}
+
 print_vless_info() {
     if [ ! -s "$META_FILE" ]; then
         if [ -s "$CONFIG_FILE" ]; then
@@ -368,6 +464,7 @@ ${CYAN}[VLESS REALITY + XTLS-Vision (Official Xray-core)]${NC}
   Private Key    : ${privkey:-<inspect $CONFIG_FILE>}
   Public Key     : $pubkey
   Short ID       : $sid
+  Google AI IP   : $(detect_google_mode)
   Config         : $CONFIG_FILE
   Client URL     : vless://${uuid}@$(format_uri_host "$host"):${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "$sni")&fp=chrome&pbk=$(url_encode "$pubkey")&sid=${sid}&type=tcp#$(url_encode "$remark")
 EOF
@@ -456,62 +553,16 @@ do_install() {
     [ -n "${privkey:-}" ] && [ -n "${pubkey:-}" ] || { err "Invalid X25519 private key or unexpected xray x25519 output."; return 1; }
     [ -n "$sid" ] || sid=$(gen_short_id)
 
+    local prev_google
+    prev_google=$(meta_get "$META_FILE" GOOGLE_IP 2>/dev/null || echo off)
+    [[ $prev_google =~ ^[46]$ ]] || prev_google=off
+
     listen_addr=$(detect_listen_addr)
     svcuser=$(service_user)
     mkdir -p "$CONFIG_DIR"
     chmod 755 "$CONFIG_DIR"
 
-    install -m 600 /dev/null "$CONFIG_FILE"
-    cat > "$CONFIG_FILE" <<EOF
-{
-  "log": {
-    "access": "none",
-    "loglevel": "warning"
-  },
-  "policy": {
-    "levels": { "0": { "bufferSize": 512 } }
-  },
-  "inbounds": [
-    {
-      "tag": "vless-reality-in",
-      "listen": $(quote_str "$listen_addr"),
-      "port": $port,
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": $(quote_str "$uuid"),
-            "flow": "xtls-rprx-vision"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "dest": $(quote_str "${sni}:443"),
-          "xver": 0,
-          "serverNames": [
-            $(quote_str "$sni")
-          ],
-          "privateKey": $(quote_str "$privkey"),
-          "shortIds": [
-            $(quote_str "$sid")
-          ]
-        }
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "freedom",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-
+    write_xray_config "$listen_addr" "$port" "$uuid" "$sni" "$privkey" "$sid" "$prev_google" "$CONFIG_FILE"
     chown "$svcuser" "$CONFIG_FILE" 2>/dev/null \
         || { chmod 644 "$CONFIG_FILE"; warn "Could not set owner of $CONFIG_FILE to $svcuser; permissions set to 644."; }
 
@@ -521,10 +572,11 @@ EOF
         [ -n "$bak" ] && cp -a "$bak" "$CONFIG_FILE" && warn "Restored previous configuration from $bak"
         return 1
     fi
+    [ "$prev_google" != "off" ] && info "Preserved Google AI IP mode: $prev_google."
 
     install -m 600 -o root -g root /dev/null "$META_FILE"
-    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPRIVATE_KEY=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\n' \
-        "$host" "$port" "$uuid" "$sni" "$privkey" "$pubkey" "$sid" "$remark" > "$META_FILE"
+    printf 'HOST=%s\nPORT=%s\nUUID=%s\nSNI=%s\nPRIVATE_KEY=%s\nPUBLIC_KEY=%s\nSHORT_ID=%s\nREMARK=%s\nGOOGLE_IP=%s\n' \
+        "$host" "$port" "$uuid" "$sni" "$privkey" "$pubkey" "$sid" "$remark" "$prev_google" > "$META_FILE"
 
     check_ipv6_slaac
 
@@ -596,7 +648,7 @@ do_uninstall() {
 }
 
 print_menu() {
-    local svc_state="not installed" cfg_state="not configured" ver p s cc tw rmem wmem
+    local svc_state="not installed" cfg_state="not configured" ver p s gip cc tw rmem wmem
     if has_cmd xray; then
         ver=$(xray_version)
         systemctl is-active --quiet "$SERVICE" 2>/dev/null \
@@ -606,7 +658,8 @@ print_menu() {
     if [ -s "$CONFIG_FILE" ]; then
         p=$(meta_get "$META_FILE" PORT 2>/dev/null || sed -n 's/.*"port":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CONFIG_FILE" | head -n1)
         s=$(meta_get "$META_FILE" SNI 2>/dev/null || true)
-        cfg_state="${GREEN}configured :${p:-?}/tcp${s:+ ($s)}${NC}"
+        gip=$(detect_google_mode)
+        cfg_state="${GREEN}configured :${p:-?}/tcp${s:+ ($s)}${NC} | GoogleAI [${gip}]"
     fi
     cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
     tw=$(fmt_bytes "$(awk '{print $3}' /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || echo 0)")
@@ -636,6 +689,9 @@ Network : TCP CC [$cc] | TCP wmem [$tw] | rmem/wmem [$rmem / $wmem]
 --- System Tuning (Optional) ---
 10. Enable kernel TCP BBR + fq + 16 MB buffers + queue tuning
 11. Remove custom sysctl tuning
+
+--- Google AI / Gemini ---
+12. Set Google AI / Gemini / Antigravity IP mode (off / 4 / 6)
 0. Exit
 EOF
 }
@@ -649,7 +705,7 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-11]: " choice || exit 0
+        read -rp "Select an option [0-12]: " choice || exit 0
         case $choice in
             1)  do_install ;;
             2)  echo; print_vless_info ;;
@@ -662,6 +718,7 @@ main() {
             9)  do_uninstall ;;
             10) do_tune_tcp_bbr ;;
             11) do_remove_tuning ;;
+            12) do_google_mode ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac

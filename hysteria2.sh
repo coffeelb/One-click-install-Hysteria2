@@ -320,9 +320,19 @@ bandwidth_block() {
     return 0
 }
 
+GOOGLE_DOMAINS=(google.com googleapis.com gstatic.com googleusercontent.com google goog deepmind.com ai.google.dev)
+
 outbound_block() {
-    [[ $1 =~ ^(46|4|64|6)$ ]] || return 0
-    printf '\noutbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: %s\n' "$1"
+    local ob=${1:-auto} g=${2:-off} d
+    [[ $ob =~ ^(46|4|64|6)$ || $g =~ ^[46]$ ]] || return 0
+    printf '\noutbounds:\n  - name: direct\n    type: direct\n'
+    [[ $ob =~ ^(46|4|64|6)$ ]] && printf '    direct:\n      mode: %s\n' "$ob"
+    if [[ $g =~ ^[46]$ ]]; then
+        printf '  - name: google_v%s\n    type: direct\n    direct:\n      mode: %s\n\nacl:\n  inline:\n' "$g" "$g"
+        for d in "${GOOGLE_DOMAINS[@]}"; do
+            printf '    - google_v%s(suffix:%s)\n' "$g" "$d"
+        done
+    fi
 }
 
 # Report active direct outbound IP mode from CONFIG_FILE (auto|46|4|64|6|custom).
@@ -335,31 +345,40 @@ detect_outbound_mode() {
         !in_ob || /^[[:space:]]*(#|$)/ { next }
         {
             s = $0; sub(/[[:space:]]+#.*$/, "", s)
-            if (s ~ /^[[:space:]]*-[[:space:]]/) { items++; sub(/^[[:space:]]*-[[:space:]]+/, "", s) }
+            if (s ~ /^[[:space:]]*-[[:space:]]/) { item++; skip_g = 0; sub(/^[[:space:]]*-[[:space:]]+/, "", s) }
             else sub(/^[[:space:]]+/, "", s)
             k = tolower(substr(s, 1, index(s, ":") - 1))
             v = tolower(substr(s, index(s, ":") + 1)); gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", v)
+            if (k == "name" && v ~ /^google_v[46]$/) { skip_g = 1; g_items++; next }
+            if (skip_g) next
             if (k == "type") t = v
             else if (k == "mode") m = v
             else if (k != "name" && k != "direct") custom = 1
         }
         END {
             if (!found) { print "auto"; exit }
-            if (custom || items != 1 || t != "direct") { print "custom"; exit }
+            if (custom || (item - g_items) != 1 || t != "direct") { print "custom"; exit }
             print (m ~ /^(46|4|64|6)$/ ? m : (m == "" || m == "auto" ? "auto" : "custom"))
         }
     ' "$cfg"
 }
 
-write_outbound_mode() {
-    local mode=$1 cfg=${2:-$CONFIG_FILE} tmp
+detect_google_mode() {
+    [ -r "${1:-$CONFIG_FILE}" ] || { printf 'off'; return 0; }
+    awk '/^[[:space:]]*-[[:space:]]*name:[[:space:]]*google_v4[[:space:]]*$/{v4=1}
+         /^[[:space:]]*-[[:space:]]*name:[[:space:]]*google_v6[[:space:]]*$/{v6=1}
+         END{print (v6 ? "6" : (v4 ? "4" : "off"))}' "${1:-$CONFIG_FILE}"
+}
+
+write_routing_blocks() {
+    local ob=$1 g=$2 cfg=${3:-$CONFIG_FILE} tmp
     tmp=$(mktemp "${cfg}.XXXXXX") || return 1
     awk '
-        /^outbounds:[[:space:]]*(#.*)?$/ { in_ob = 1; next }
-        in_ob && /^[A-Za-z0-9_][A-Za-z0-9_-]*:/ { in_ob = 0 }
-        !in_ob { lines[++n] = $0 }
+        /^(outbounds|acl):[[:space:]]*(#.*)?$/ { skip = 1; next }
+        skip && /^[A-Za-z0-9_][A-Za-z0-9_-]*:/ { skip = 0 }
+        !skip { lines[++n] = $0 }
         END { while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print lines[i] }
-    ' "$cfg" > "$tmp" && outbound_block "$mode" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    ' "$cfg" > "$tmp" && outbound_block "$ob" "$g" >> "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$cfg" "$tmp" 2>/dev/null || chmod 600 "$tmp"
     chown --reference="$cfg" "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$cfg"
@@ -408,8 +427,9 @@ apply_config_change() {
 
 do_outbound_mode() {
     [ -s "$CONFIG_FILE" ] || { warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1; }
-    local cur choice mode
+    local cur gcur choice mode
     cur=$(detect_outbound_mode "$CONFIG_FILE")
+    gcur=$(detect_google_mode "$CONFIG_FILE")
     echo
     info "Current outbound IP mode: $cur"
     printf '  1. auto (default)  2. 46 (IPv4-first)  3. 4 (IPv4-only)  4. 64 (IPv6-first)  5. 6 (IPv6-only)  0. Cancel\n'
@@ -427,7 +447,32 @@ do_outbound_mode() {
             confirm "Continue anyway?" || return 0
         fi
     fi
-    apply_config_change "Outbound IP mode set to $mode" write_outbound_mode "$mode" "$CONFIG_FILE"
+    apply_config_change "Outbound IP mode set to $mode" write_routing_blocks "$mode" "$gcur" "$CONFIG_FILE"
+}
+
+do_google_mode() {
+    [ -s "$CONFIG_FILE" ] || { warn "Hysteria 2 is not configured yet. Run option 1 first."; return 1; }
+    local ob cur choice mode
+    ob=$(detect_outbound_mode "$CONFIG_FILE")
+    [ "$ob" = "custom" ] && { warn "Custom outbounds detected in $CONFIG_FILE; refusing to overwrite."; return 1; }
+    cur=$(detect_google_mode "$CONFIG_FILE")
+    echo
+    info "Current Google AI / Gemini / Antigravity IP mode: $cur (excludes YouTube)"
+    printf '  1. off (follow global)  2. 4 (IPv4-only)  3. 6 (IPv6-only)  0. Cancel\n'
+    read -rp "Select Google AI IP mode [0-3]: " choice || return 0
+    case $choice in
+        1) mode=off ;; 2) mode=4 ;; 3) mode=6 ;;
+        0|"") return 0 ;; *) warn "Invalid option: $choice"; return 1 ;;
+    esac
+    [ "$cur" = "$mode" ] && { info "Google AI IP mode is already $mode."; return 0; }
+    if [ "$mode" = "6" ]; then
+        check_ipv6_slaac
+        if ! probe_ipv6 >/dev/null; then
+            warn "Default IPv6 outbound unavailable; Google AI IPv6-only will break Google/Gemini/Antigravity traffic."
+            confirm "Continue anyway?" || return 0
+        fi
+    fi
+    apply_config_change "Google AI IP mode set to $mode" write_routing_blocks "$ob" "$mode" "$CONFIG_FILE"
 }
 
 do_toggle_ignore_bw() {
@@ -512,6 +557,7 @@ ${hop_line}  Password       : $password
   Masquerade page: $MASQ_DIR/index.html
   Bandwidth      : $bw_line
   Outbound IP    : $(detect_outbound_mode "$CONFIG_FILE")
+  Google AI IP   : $(detect_google_mode "$CONFIG_FILE")
   Force BBR      : $(detect_ignore_bw "$CONFIG_FILE")
   Client URL     : hysteria2://$(url_encode "$password")@$(format_uri_host "$server_ip"):${port}/?sni=${domain}${hop_q}#$(url_encode "$domain")
 EOF
@@ -619,7 +665,7 @@ wait_acme_cert() {
 }
 
 do_install() {
-    local hop_prev hop_ok=1 port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto prev_ignore_bw=off ok=0
+    local hop_prev hop_ok=1 port domain email password bw_up bw_down bak="" svcuser server_ip prev_outbound=auto prev_google=off prev_ignore_bw=off ok=0
 
     echo
     info "Hysteria 2 installation wizard (press Enter to accept defaults)"
@@ -667,6 +713,7 @@ do_install() {
 
     if [ -s "$CONFIG_FILE" ]; then
         prev_outbound=$(detect_outbound_mode "$CONFIG_FILE")
+        prev_google=$(detect_google_mode "$CONFIG_FILE")
         prev_ignore_bw=$(detect_ignore_bw "$CONFIG_FILE")
         bak="${CONFIG_FILE}.$(date +%Y%m%d-%H%M%S).bak"
         cp -a "$CONFIG_FILE" "$bak" && info "Backed up previous configuration to $bak"
@@ -707,12 +754,9 @@ EOF
         printf '\nignoreClientBandwidth: true\n' >> "$CONFIG_FILE"
         info "Preserved ignoreClientBandwidth: true."
     fi
-    case $prev_outbound in
-        46|4|64|6)
-            outbound_block "$prev_outbound" >> "$CONFIG_FILE"
-            info "Preserved outbound IP mode: $prev_outbound."
-            ;;
-    esac
+    outbound_block "$prev_outbound" "${prev_google:-off}" >> "$CONFIG_FILE"
+    [[ $prev_outbound =~ ^(46|4|64|6)$ ]] && info "Preserved outbound IP mode: $prev_outbound."
+    [[ ${prev_google:-off} =~ ^[46]$ ]] && info "Preserved Google AI IP mode: $prev_google."
 
     chown "$svcuser" "$CONFIG_FILE" 2>/dev/null \
         || { chmod 644 "$CONFIG_FILE"; warn "Could not set owner of $CONFIG_FILE to $svcuser; permissions set to 644."; }
@@ -822,7 +866,7 @@ do_show_config() {
 }
 
 print_menu() {
-    local svc_state="not installed" cfg_state="not configured" ver p d ob fbbr cc rmem wmem
+    local svc_state="not installed" cfg_state="not configured" ver p d ob gip fbbr cc rmem wmem
     if has_cmd hysteria; then
         ver=$(hysteria_version)
         systemctl is-active --quiet "$SERVICE" 2>/dev/null \
@@ -833,8 +877,9 @@ print_menu() {
         p=$(meta_get "$META_FILE" PORT 2>/dev/null || sed -n 's/^listen:[[:space:]]*.*:\([0-9][0-9]*\).*/\1/p' "$CONFIG_FILE" | head -n1)
         d=$(meta_get "$META_FILE" DOMAIN 2>/dev/null || true)
         ob=$(detect_outbound_mode "$CONFIG_FILE")
+        gip=$(detect_google_mode "$CONFIG_FILE")
         fbbr=$(detect_ignore_bw "$CONFIG_FILE")
-        cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC} | Outbound [${ob}] | ForceBBR [${fbbr}]"
+        cfg_state="${GREEN}configured :${p:-?}/udp${d:+ ($d)}${NC} | Outbound [${ob}] | GoogleAI [${gip}] | ForceBBR [${fbbr}]"
     fi
     cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")
     rmem=$(fmt_bytes "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)")
@@ -867,8 +912,9 @@ Network : TCP CC [$cc] | UDP rmem/wmem [$rmem / $wmem]
 13. Enable kernel TCP BBR + fq + 16 MB buffers + queue tuning
 14. Remove custom sysctl tuning
 
---- Port Hopping ---
+--- Port Hopping & Google AI ---
 15. Set / change / disable UDP port hopping
+16. Set Google AI / Gemini / Antigravity IP mode (off / 4 / 6)
 0. Exit
 EOF
 }
@@ -882,7 +928,7 @@ main() {
     local choice
     while true; do
         print_menu
-        read -rp "Select an option [0-15]: " choice || exit 0
+        read -rp "Select an option [0-16]: " choice || exit 0
         case $choice in
             1)  do_install ;;
             2)  echo; print_hy2_info ;;
@@ -899,6 +945,7 @@ main() {
             13) do_tune_tcp_bbr ;;
             14) do_remove_tuning ;;
             15) do_port_hop "$META_FILE" ;;
+            16) do_google_mode ;;
             0)  echo "Exiting"; exit 0 ;;
             *)  warn "Invalid option: $choice" ;;
         esac
