@@ -131,6 +131,61 @@ detect_public_ip() {
     return 1
 }
 
+# Probe outbound IPv6 connectivity; optional $1 binds source IPv6.
+probe_ipv6() {
+    local extra=() url ip
+    [ -n "${1:-}" ] && extra=(--interface "$1")
+    for url in https://api64.ipify.org https://ipv6.icanhazip.com; do
+        ip=$(curl -6 -fsSL --max-time 4 "${extra[@]}" "$url" 2>/dev/null | tr -d '[:space:]')
+        valid_ipv6 "$ip" && { printf '%s' "$ip"; return 0; }
+    done
+    return 1
+}
+
+# Detect & fix broken SLAAC IPv6 coexisting with a working static IPv6 on the same interface.
+check_ipv6_slaac() {
+    has_cmd ip || return 0
+    local dump iface line cidr ip good conf ans out
+    local -a statics=() slaacs=() dead=()
+    local -A seen=()
+    dump=$(ip -6 -o addr show scope global 2>/dev/null) || return 0
+    [ -n "$dump" ] || return 0
+    for iface in $(awk '{sub(/@.*/,"",$2); print $2}' <<< "$dump"); do
+        [ -n "${seen[$iface]:-}" ] && continue; seen[$iface]=1
+        statics=(); slaacs=(); good=""; dead=()
+        while IFS= read -r line; do
+            [[ " $line " == *" deprecated "* || " $line " == *" tentative "* || " $line " == *" dadfailed "* ]] && continue
+            cidr=$(awk '{print $4}' <<< "$line"); valid_ipv6 "${cidr%/*}" || continue
+            [[ " $line " == *" dynamic "* || " $line " == *" mngtmpaddr "* ]] && slaacs+=("$cidr") || statics+=("${cidr%/*}")
+        done < <(awk -v i="$iface" '$2==i || index($2, i "@")==1' <<< "$dump")
+        [ "${#statics[@]}" -gt 0 ] && [ "${#slaacs[@]}" -gt 0 ] || continue
+        probe_ipv6 >/dev/null && return 0
+        for ip in "${statics[@]}"; do probe_ipv6 "$ip" >/dev/null && { good=$ip; break; }; done
+        [ -n "$good" ] || continue
+        for cidr in "${slaacs[@]}"; do probe_ipv6 "${cidr%/*}" >/dev/null || dead+=("$cidr"); done
+        [ "${#dead[@]}" -gt 0 ] || continue
+        warn "Broken SLAAC IPv6 on $iface: static $good works, SLAAC ${dead[*]} times out."
+        read -rp "Disable SLAAC on $iface and remove dead address(es)? [Y/n]: " ans || return 0
+        [[ $ans =~ ^[Nn]$ ]] && { warn "Skipped IPv6 SLAAC fix on $iface."; continue; }
+        mkdir -p /etc/sysctl.d
+        conf="/etc/sysctl.d/99-disable-ra-${iface//[^A-Za-z0-9_.-]/_}.conf"
+        { ip -6 route show default dev "$iface" 2>/dev/null | grep -q 'proto static' \
+            && printf 'net.ipv6.conf.%s.accept_ra = 0\n' "$iface"
+          printf 'net.ipv6.conf.%s.autoconf = 0\n' "$iface"; } > "$conf" && chmod 644 "$conf"
+        (has_cmd sysctl && sysctl -p "$conf" >/dev/null 2>&1) \
+            && info "Saved $conf." || warn "Could not apply $conf (read-only /proc/sys)."
+        for cidr in "${dead[@]}"; do
+            ip -6 addr del "$cidr" dev "$iface" 2>/dev/null \
+                && info "Removed $cidr from $iface." || warn "Failed to remove $cidr."
+        done
+        out=$(probe_ipv6) && info "IPv6 outbound restored ($out)." \
+            || warn "Default IPv6 still timed out; check: ip -6 route show default"
+        { ls /etc/netplan/*.yaml >/dev/null 2>&1 || grep -qs "$iface" /etc/network/interfaces 2>/dev/null; } \
+            && warn "For reboot persistence, set accept-ra: false (netplan) or accept_ra 0 (/etc/network/interfaces)."
+    done
+    return 0
+}
+
 firewall_hint() {
     local desc=$1; shift
     local ports=("$@") ufw_cmd="" fcmd="" p
@@ -365,6 +420,13 @@ do_outbound_mode() {
     esac
     [ "$cur" = "$mode" ] && { info "Outbound IP mode is already $mode."; return 0; }
     [ "$cur" = "custom" ] && { warn "Custom outbounds detected in $CONFIG_FILE."; confirm "Overwrite it?" || return 0; }
+    if [[ $mode == 6 || $mode == 64 ]]; then
+        check_ipv6_slaac
+        if ! probe_ipv6 >/dev/null; then
+            warn "Default IPv6 outbound unavailable; mode $mode $([ "$mode" = 6 ] && echo 'will break proxy traffic' || echo 'will fall back to IPv4')."
+            confirm "Continue anyway?" || return 0
+        fi
+    fi
     apply_config_change "Outbound IP mode set to $mode" write_outbound_mode "$mode" "$CONFIG_FILE"
 }
 
@@ -666,6 +728,8 @@ EOF
     else
         hop_remove
     fi
+
+    check_ipv6_slaac
 
     systemctl enable "$SERVICE" >/dev/null 2>&1
     info "Restarting $SERVICE and waiting up to 60 seconds for ACME certificate issuance ..."
