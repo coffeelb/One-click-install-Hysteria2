@@ -186,6 +186,8 @@ check_ipv6_slaac() {
             printf 'network:\n  version: 2\n  ethernets:\n    %s:\n      accept-ra: false\n      dhcp6: false\n' "$iface" > "$np_conf" && chmod 600 "$np_conf"
             if netplan generate >/dev/null 2>&1 && netplan apply >/dev/null 2>&1; then
                 info "Applied netplan IPv6AcceptRA=no ($np_conf)."
+                ip -6 route show default 2>/dev/null | grep -qE "dev ${iface}([[:space:]]|$)" \
+                    || { systemctl restart systemd-networkd >/dev/null 2>&1 && sleep 2 || true; }
             else
                 rm -f "$np_conf"
                 warn "netplan rejected $np_conf (reverted); set accept-ra: false manually in /etc/netplan/."
