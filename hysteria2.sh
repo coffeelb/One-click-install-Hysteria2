@@ -340,18 +340,34 @@ bandwidth_block() {
     return 0
 }
 
+YOUTUBE_DOMAINS=(youtube.com googlevideo.com ytimg.com youtu.be ggpht.com youtubei.googleapis.com youtube-nocookie.com youtubekids.com youtubeeducation.com yt.be)
 GOOGLE_DOMAINS=(google.com googleapis.com googleusercontent.com gstatic.com google.dev google goog deepmind.com ai.studio withgoogle.com g.co 1e100.net)
 
 outbound_block() {
     local ob=${1:-auto} g=${2:-off} d
     [[ $ob =~ ^(46|4|64|6)$ || $g =~ ^[46]$ ]] || return 0
+    if [[ $g =~ ^[46]$ ]]; then
+        cat <<'EOF'
+
+sniff:
+  enable: true
+  timeout: 2s
+  rewriteDomain: false
+  tcpPorts: 80,443
+  udpPorts: 443
+EOF
+    fi
     printf '\noutbounds:\n  - name: direct\n    type: direct\n'
     [[ $ob =~ ^(46|4|64|6)$ ]] && printf '    direct:\n      mode: %s\n' "$ob"
     if [[ $g =~ ^[46]$ ]]; then
         printf '  - name: google_v%s\n    type: direct\n    direct:\n      mode: %s\n\nacl:\n  inline:\n' "$g" "$([ "$g" = 6 ] && echo 64 || echo 4)"
+        for d in "${YOUTUBE_DOMAINS[@]}"; do
+            printf '    - direct(suffix:%s)\n' "$d"
+        done
         for d in "${GOOGLE_DOMAINS[@]}"; do
             printf '    - google_v%s(suffix:%s)\n' "$g" "$d"
         done
+        printf '    - direct(all)\n'
     fi
 }
 
@@ -394,7 +410,7 @@ write_routing_blocks() {
     local ob=$1 g=$2 cfg=${3:-$CONFIG_FILE} tmp
     tmp=$(mktemp "${cfg}.XXXXXX") || return 1
     awk '
-        /^(outbounds|acl):[[:space:]]*(#.*)?$/ { skip = 1; next }
+        /^(sniff|outbounds|acl):[[:space:]]*(#.*)?$/ { skip = 1; next }
         skip && /^[A-Za-z0-9_][A-Za-z0-9_-]*:/ { skip = 0 }
         !skip { lines[++n] = $0 }
         END { while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print lines[i] }

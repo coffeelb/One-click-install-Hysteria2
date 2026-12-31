@@ -358,18 +358,20 @@ do_remove_tuning() {
     info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
 }
 
+YOUTUBE_DOMAINS=(youtube.com googlevideo.com ytimg.com youtu.be ggpht.com youtubei.googleapis.com youtube-nocookie.com youtubekids.com youtubeeducation.com yt.be)
 GOOGLE_DOMAINS=(google.com googleapis.com googleusercontent.com gstatic.com google.dev google goog deepmind.com ai.studio withgoogle.com g.co 1e100.net)
 
 write_xray_config() {
     local listen_addr=$1 port=$2 uuid=$3 sni=$4 privkey=$5 sid=$6 g=${7:-off} cfg=${8:-$CONFIG_FILE}
-    local sniff="" extra_out="" routing="" d list=""
+    local sniff="" extra_out="" routing="" d yt_list="" g_list=""
     if [[ $g =~ ^[46]$ ]]; then
         local strat=ForceIPv4
         [ "$g" = 6 ] && strat=UseIPv6
-        for d in "${GOOGLE_DOMAINS[@]}"; do list+="${list:+, }\"domain:$d\""; done
+        for d in "${YOUTUBE_DOMAINS[@]}"; do yt_list+="${yt_list:+, }\"domain:$d\""; done
+        for d in "${GOOGLE_DOMAINS[@]}"; do g_list+="${g_list:+, }\"domain:$d\""; done
         sniff=$',\n      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }'
         extra_out=$',\n    { "protocol": "freedom", "tag": "google-out", "streamSettings": { "sockopt": { "domainStrategy": "'"$strat"'" } } }'
-        routing=$',\n  "routing": { "rules": [{ "type": "field", "domain": ['"$list"$'], "outboundTag": "google-out" }] }'
+        routing=$',\n  "routing": { "rules": [{ "type": "field", "domain": ['"$yt_list"$'], "outboundTag": "direct" }, { "type": "field", "domain": ['"$g_list"$'], "outboundTag": "google-out" }] }'
     fi
     install -m 600 /dev/null "$cfg"
     cat > "$cfg" <<EOF
