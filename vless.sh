@@ -358,7 +358,7 @@ do_remove_tuning() {
     info "Removed custom sysctl tuning file. Reboot to fully revert runtime kernel values to OS defaults."
 }
 
-GOOGLE_DOMAINS=(google.com googleapis.com gstatic.com googleusercontent.com google goog deepmind.com ai.google.dev)
+GOOGLE_DOMAINS=(google.com googleapis.com googleusercontent.com gstatic.com google.dev google goog deepmind.com ai.studio withgoogle.com g.co 1e100.net)
 
 write_xray_config() {
     local listen_addr=$1 port=$2 uuid=$3 sni=$4 privkey=$5 sid=$6 g=${7:-off} cfg=${8:-$CONFIG_FILE}

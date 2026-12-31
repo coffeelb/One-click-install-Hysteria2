@@ -340,7 +340,7 @@ bandwidth_block() {
     return 0
 }
 
-GOOGLE_DOMAINS=(google.com googleapis.com gstatic.com googleusercontent.com google goog deepmind.com ai.google.dev)
+GOOGLE_DOMAINS=(google.com googleapis.com googleusercontent.com gstatic.com google.dev google goog deepmind.com ai.studio withgoogle.com g.co 1e100.net)
 
 outbound_block() {
     local ob=${1:-auto} g=${2:-off} d
